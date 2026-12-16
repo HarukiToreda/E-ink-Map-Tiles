@@ -17,6 +17,7 @@ import { buildRasterPmtiles } from "./pmtilesWriter";
 import { rawBytesPerTile, type TileCoordinate } from "./tiles";
 import { sdCardAttributionText, sdCardLicenseText } from "./sdCardBundle";
 import type { TilePlanRequest, TilePlanResponse } from "./workerProtocol";
+import { UpstreamDownloadBudget } from "./upstreamDownload";
 
 type Progress = (job: ExportJob) => void;
 
@@ -160,6 +161,7 @@ export async function exportInBrowser({
   progress(jobSnapshot(job));
   const cacheNamespace = renderCacheNamespace(projectId, renderRevision),
     converter = new ConversionWorkerClient(),
+    downloadBudget = new UpstreamDownloadBudget(),
     packed: Array<PackedTile | undefined> = new Array(tiles.length);
   const desktop = window.einkMapDesktop,
     desktopZip =
@@ -220,7 +222,7 @@ export async function exportInBrowser({
         if (index >= tiles.length) return;
         if (signal.aborted) throw new DOMException("Export cancelled", "AbortError");
         const tile = tiles[index],
-          pixels = await renderTilePixels(session, tile, cacheNamespace, signal);
+          pixels = await renderTilePixels(session, tile, cacheNamespace, signal, downloadBudget);
         if (signal.aborted) throw new DOMException("Export cancelled", "AbortError");
         if (kind === "normal-zip" || kind === "mui-pmtiles") {
           const png = encodeMuiIndexedPng(pixels);

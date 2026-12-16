@@ -56,6 +56,7 @@ export function Sidebar(props: SidebarProps) {
       <ExportSection
         session={session}
         estimate={props.estimate}
+        upstreamBytes={props.upstreamBytes}
         estimateError={props.estimateError}
         estimateProgress={props.estimateProgress}
         exportJob={props.exportJob}

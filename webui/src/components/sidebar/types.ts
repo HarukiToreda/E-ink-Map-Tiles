@@ -18,6 +18,7 @@ export interface SidebarProps {
   onImportSession: (file: File) => void;
   onGeoJsonFiles: (files: File[]) => void;
   estimate: ExportEstimate | null;
+  upstreamBytes: number | null;
   estimateError: string | null;
   estimateProgress: TileEstimateProgress | null;
   exportJob: ExportJob | null;

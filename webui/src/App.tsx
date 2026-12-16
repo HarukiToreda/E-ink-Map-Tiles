@@ -1,11 +1,16 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import "./app.css";
 import { BrowserMap, type FitRequest } from "./BrowserMap";
-import { errorMessage } from "./browser/format";
+import { errorMessage, formatBytes } from "./browser/format";
 import { geoJsonBounds, isJsonObject, selectionGeometry } from "./browser/geojson";
 import { sourceMaxZoom, zoomLabel } from "./browser/mapConfig";
 import { boundsCenter, MAX_DISPLAY_ZOOM } from "./browser/mercator";
 import { exportInBrowser } from "./browser/exporter";
+import {
+  estimateUpstreamDownloadBytes,
+  estimateUpstreamDownloadBytesByZoom,
+  UPSTREAM_DOWNLOAD_WARNING_BYTES,
+} from "./browser/upstreamDownload";
 import {
   resolveBrowserLocationBoundary,
   searchBrowserLocations,
@@ -40,6 +45,14 @@ export default function App() {
   const { project, projectRef, saving, save, saveRender, saveChainRef, updateView, importSession } =
     useProject(reportError);
   const tileEstimate = useTileEstimate(project?.session ?? null);
+  const source = project?.session.render.source;
+  const { exactTiles, estimate } = tileEstimate;
+  const upstreamBytes = useMemo(() => {
+    if (source !== "openfreemap-vector") return null;
+    const session = { render: { source } };
+    if (exactTiles) return estimateUpstreamDownloadBytes(exactTiles, session);
+    return estimate ? estimateUpstreamDownloadBytesByZoom(estimate.zooms, session) : null;
+  }, [source, exactTiles, estimate]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -61,6 +74,16 @@ export default function App() {
 
   const startExport = async (kind: ExportKind) => {
     if (!project) return;
+    const plannedTiles = tileEstimate.exactTiles ?? undefined;
+    if (upstreamBytes !== null) {
+      if (
+        upstreamBytes >= UPSTREAM_DOWNLOAD_WARNING_BYTES &&
+        !window.confirm(
+          `This export may download about ${formatBytes(upstreamBytes)} of OpenFreeMap tiles. Continue?`,
+        )
+      )
+        return;
+    }
     setError(null);
     const controller = new AbortController();
     exportController.current = controller;
@@ -72,7 +95,7 @@ export default function App() {
         kind,
         signal: controller.signal,
         progress: setExportJob,
-        plannedTiles: tileEstimate.exactTiles ?? undefined,
+        plannedTiles,
       });
       setExportJob(result);
       if (result.error) setError(result.error);
@@ -272,6 +295,7 @@ export default function App() {
           }}
           onGeoJsonFiles={(files) => void importGeoJson(files)}
           estimate={tileEstimate.estimate}
+          upstreamBytes={upstreamBytes}
           estimateError={tileEstimate.error}
           estimateProgress={tileEstimate.progress}
           exportJob={exportJob}

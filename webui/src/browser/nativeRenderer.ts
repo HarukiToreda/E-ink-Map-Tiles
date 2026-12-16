@@ -6,6 +6,7 @@ import { drawProjectMarkers } from "./markerDrawing";
 import { sourceMaxZoom } from "./mapConfig";
 import { lonLatToWorld, TILE_SIZE } from "./mercator";
 import { tileBounds, type TileCoordinate } from "./tiles";
+import type { UpstreamDownloadBudget } from "./upstreamDownload";
 
 const SIZE = TILE_SIZE;
 const SOURCE_CACHE_LIMIT = 32,
@@ -116,16 +117,23 @@ function touchLru<K, V>(cache: Map<K, V>, key: K, value: V, limit: number) {
   }
 }
 
-async function preparedVectorTile(url: string): Promise<PreparedVectorTile> {
+async function preparedVectorTile(
+  url: string,
+  signal?: AbortSignal,
+  downloadBudget?: UpstreamDownloadBudget,
+): Promise<PreparedVectorTile> {
   const existing = sourceTileCache.get(url);
   if (existing) {
     touchLru(sourceTileCache, url, existing, SOURCE_CACHE_LIMIT);
     return existing;
   }
   const pending = (async () => {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal });
     if (!response.ok) throw new Error(`OpenFreeMap tile request failed (${response.status})`);
-    const vector = new VectorTile(new PbfReader(new Uint8Array(await response.arrayBuffer())));
+    const bytes = downloadBudget
+      ? await downloadBudget.read(response, signal)
+      : new Uint8Array(await response.arrayBuffer());
+    const vector = new VectorTile(new PbfReader(bytes));
     const layers: PreparedVectorTile["layers"] = {};
     for (const name of usedLayers) {
       const layer = vector.layers[name];
@@ -452,17 +460,22 @@ function labels(
   }
 }
 
-async function imageFrom(url: string): Promise<ImageBitmap> {
-  const response = await fetch(url);
+async function imageFrom(url: string, signal?: AbortSignal): Promise<ImageBitmap> {
+  const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`Map tile request failed (${response.status})`);
   return createImageBitmap(await response.blob());
 }
 
-async function drawTerrain(context: CanvasRenderingContext2D, tile: TileCoordinate) {
+async function drawTerrain(
+  context: CanvasRenderingContext2D,
+  tile: TileCoordinate,
+  signal?: AbortSignal,
+) {
   if (tile.z < 4) return;
   try {
     const image = await imageFrom(
       `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${tile.z}/${tile.x}/${tile.y}.png`,
+      signal,
     );
     const terrain = document.createElement("canvas");
     terrain.width = terrain.height = SIZE;
@@ -490,7 +503,8 @@ async function drawTerrain(context: CanvasRenderingContext2D, tile: TileCoordina
         base.data[offset + 2] = Math.round(base.data[offset + 2] * 0.72 + shade * 0.28);
       }
     context.putImageData(base, 0, 0);
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     // Terrain is an optional enhancement; keep the vector base if it is unavailable.
   }
 }
@@ -557,6 +571,7 @@ async function renderNativeTileUncached(
   tile: TileCoordinate,
   cacheNamespace?: string,
   signal?: AbortSignal,
+  downloadBudget?: UpstreamDownloadBudget,
 ): Promise<HTMLCanvasElement> {
   signal?.throwIfAborted();
   const canvas = document.createElement("canvas");
@@ -583,6 +598,7 @@ async function renderNativeTileUncached(
   if (session.render.source === "usgs-topo") {
     const image = await imageFrom(
       `https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/${tile.z}/${tile.y}/${tile.x}`,
+      signal,
     );
     context.drawImage(image, 0, 0, SIZE, SIZE);
     image.close();
@@ -599,6 +615,8 @@ async function renderNativeTileUncached(
       : IDENTITY_VIEW;
     const vector = await preparedVectorTile(
       `https://tiles.openfreemap.org/planet/latest/${sourceTile.z}/${sourceTile.x}/${sourceTile.y}.pbf`,
+      signal,
+      downloadBudget,
     );
     signal?.throwIfAborted();
     const enabled = new Set(session.render.elements),
@@ -611,7 +629,7 @@ async function renderNativeTileUncached(
       polygons(context, vector.layers.landuse, palette.landuse, undefined, vectorView);
       polygons(context, vector.layers.park, palette.park, eink ? "#aaaaaa" : "#5fd064", vectorView);
     }
-    if (session.render.style === "osm-eink-topo") await drawTerrain(context, tile);
+    if (session.render.style === "osm-eink-topo") await drawTerrain(context, tile, signal);
     if (enabled.has("water")) {
       polygons(context, vector.layers.water, palette.water, palette.water, vectorView);
       lines(context, vector.layers.waterway, palette.water, 1, vectorView);
@@ -664,9 +682,11 @@ export function renderNativeTile(
   tile: TileCoordinate,
   cacheNamespace?: string,
   signal?: AbortSignal,
+  downloadBudget?: UpstreamDownloadBudget,
 ): Promise<HTMLCanvasElement> {
   signal?.throwIfAborted();
-  if (!cacheNamespace) return renderNativeTileUncached(session, tile, undefined, signal);
+  if (!cacheNamespace)
+    return renderNativeTileUncached(session, tile, undefined, signal, downloadBudget);
   const key = `${cacheNamespace}:${tile.z}/${tile.x}/${tile.y}`;
   const existing = renderedTileCache.get(key);
   if (existing) {
@@ -676,7 +696,7 @@ export function renderNativeTile(
       return canvas;
     });
   }
-  const pending = renderNativeTileUncached(session, tile, cacheNamespace);
+  const pending = renderNativeTileUncached(session, tile, cacheNamespace, signal, downloadBudget);
   touchLru(renderedTileCache, key, pending, RENDER_CACHE_LIMIT);
   pending.catch(() => renderedTileCache.get(key) === pending && renderedTileCache.delete(key));
   return pending.then((canvas) => {
