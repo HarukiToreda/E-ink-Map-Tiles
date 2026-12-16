@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import lz4.block
 import math
 import queue
 import re
 import struct
-import tempfile
 import threading
 import time
 import tkinter as tk
@@ -15,6 +15,7 @@ from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import redirect_stdout
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -33,6 +34,8 @@ MAX_PREVIEW_ZOOM = cli.TOPO_MAX_DETAIL_ZOOM
 # reveals real map content instead of blank canvas until it exceeds this buffer.
 PREVIEW_PAD_PX = 256
 PREVIEW_CACHE_TILES = 192
+INKHUD_TILE_CACHE_SIZE = 512
+INKHUD_SIZE_WORKERS = 4
 NAVIGATION_PREVIEW_DELAY_MS = 20
 NORMAL_PREVIEW_MAX_ZOOM = cli.OPENFREEMAP_MAX_DETAIL_ZOOM
 ELEMENT_LABELS = {
@@ -336,6 +339,7 @@ class DesktopApp(tk.Tk):
         self.preview_thread: threading.Thread | None = None
         self.preview_cancel = threading.Event()
         self.preview_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="preview-tile")
+        self.inkhud_size_executor = ThreadPoolExecutor(max_workers=INKHUD_SIZE_WORKERS, thread_name_prefix="tile-size")
         self.preview_results: queue.SimpleQueue = queue.SimpleQueue()
         self.preview_prefetch_cancel = threading.Event()
         self.preview_prefetch_after_id: str | None = None
@@ -358,6 +362,9 @@ class DesktopApp(tk.Tk):
         self._inkhud_sample_after_id: str | None = None
         self._inkhud_sample_job_key: tuple | None = None
         self._inkhud_sample_cancel: "threading.Event | None" = None
+        self._inkhud_size_progress = (0, 0)
+        self._inkhud_size_error = False
+        self.inkhud_tile_cache: OrderedDict[tuple, bytes] = OrderedDict()
         self.inkhud_omit_zooms: set[int] = set()
         # Per-zoom grid overrides (e.g. {15: 4} to give z15 a 4x4 grid). Zooms
         # absent here use the global "inkhud_grid" value. When all active zooms
@@ -407,8 +414,11 @@ class DesktopApp(tk.Tk):
 
     def destroy(self) -> None:
         self.preview_cancel.set()
+        if self._inkhud_sample_cancel is not None:
+            self._inkhud_sample_cancel.set()
         self.preview_prefetch_cancel.set()
         self.preview_executor.shutdown(wait=False, cancel_futures=True)
+        self.inkhud_size_executor.shutdown(wait=False, cancel_futures=True)
         super().destroy()
 
     def make_vars(self) -> dict[str, tk.Variable]:
@@ -643,7 +653,7 @@ class DesktopApp(tk.Tk):
     def bind_live_controls(self) -> None:
         preview_keys = ("mode", "brightness", "contrast", "threshold", "source", "url", "style")
         for key in preview_keys:
-            self.vars[key].trace_add("write", lambda *_args: self.queue_live_update(preview=True, estimate=False))
+            self.vars[key].trace_add("write", lambda *_args: self.queue_live_update(preview=True, estimate=True))
         self.vars["brightness"].trace_add("write", lambda *_args: self.on_brightness_changed())
         self.vars["contrast"].trace_add("write", lambda *_args: self.on_contrast_changed())
         self.vars["threshold"].trace_add("write", lambda *_args: self.update_slider_labels())
@@ -676,7 +686,7 @@ class DesktopApp(tk.Tk):
 
     def element_changed(self) -> None:
         if not self.applying_style_preset:
-            self.queue_live_update(preview=True, estimate=False)
+            self.queue_live_update(preview=True, estimate=True)
 
     def apply_style_preset(self) -> None:
         style = self.vars["style"].get()
@@ -693,6 +703,8 @@ class DesktopApp(tk.Tk):
     def queue_live_update(self, preview: bool, estimate: bool) -> None:
         if self.syncing_view_bounds:
             return
+        if estimate and not self.applying_style_preset:
+            self.update_inkhud_flash_bars()
         if self.live_update_after_id is not None:
             try:
                 self.after_cancel(self.live_update_after_id)
@@ -963,7 +975,7 @@ class DesktopApp(tk.Tk):
 
     def _on_geojson_label_zoom_range_changed(self) -> None:
         self.draw_geojson_overlay()
-        self.queue_live_update(preview=True, estimate=False)
+        self.queue_live_update(preview=True, estimate=True)
 
     def _geojson_combined_bbox(self, visible_only: bool = True) -> tuple[float, float, float, float] | None:
         lons: list[float] = []
@@ -1045,7 +1057,7 @@ class DesktopApp(tk.Tk):
         self.draw_tile_grid_overlay()
         self.update_inkhud_flash_bars()
         self.update_inkhud2_info()
-        self.queue_live_update(preview=True, estimate=False)
+        self.queue_live_update(preview=True, estimate=True)
 
     def import_geojson_layer(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -1075,7 +1087,7 @@ class DesktopApp(tk.Tk):
             })
         self.refresh_geojson_list()
         self.draw_geojson_overlay()
-        self.queue_live_update(preview=True, estimate=False)
+        self.queue_live_update(preview=True, estimate=True)
 
     LABEL_PROPERTY_KEYS = ("name", "NAME", "Name", "label", "LABEL", "title")
 
@@ -1193,7 +1205,7 @@ class DesktopApp(tk.Tk):
             def on_toggle(idx=i, v=visible_var):
                 self.geojson_layers[idx]["visible"] = v.get()
                 self.draw_geojson_overlay()
-                self.queue_live_update(preview=True, estimate=False)
+                self.queue_live_update(preview=True, estimate=True)
 
             ttk.Checkbutton(row, variable=visible_var, command=on_toggle).grid(row=0, column=0, padx=(0, 4))
             count = len(layer["primitives"])
@@ -1205,7 +1217,7 @@ class DesktopApp(tk.Tk):
                 def on_toggle_labels(idx=i, v=labels_var):
                     self.geojson_layers[idx]["show_labels"] = v.get()
                     self.draw_geojson_overlay()
-                    self.queue_live_update(preview=True, estimate=False)
+                    self.queue_live_update(preview=True, estimate=True)
 
                 ttk.Checkbutton(
                     row, text="labels", variable=labels_var, command=on_toggle_labels,
@@ -1225,7 +1237,7 @@ class DesktopApp(tk.Tk):
                 except ValueError:
                     return
                 self.draw_geojson_overlay()
-                self.queue_live_update(preview=True, estimate=False)
+                self.queue_live_update(preview=True, estimate=True)
 
             min_spin = ttk.Spinbox(zoom_row, textvariable=layer_min_var, from_=0, to=20, width=4)
             min_spin.grid(row=0, column=1)
@@ -1243,7 +1255,7 @@ class DesktopApp(tk.Tk):
             self.geojson_layers.pop(index)
         self.refresh_geojson_list()
         self.draw_geojson_overlay()
-        self.queue_live_update(preview=True, estimate=False)
+        self.queue_live_update(preview=True, estimate=True)
 
     def draw_geojson_overlay(self) -> None:
         from PIL import ImageTk
@@ -1654,7 +1666,7 @@ class DesktopApp(tk.Tk):
     def set_all_elements(self, enabled: bool) -> None:
         for element in cli.MAP_ELEMENTS:
             self.vars[f"element_{element}"].set(enabled)
-        self.queue_live_update(preview=True, estimate=False)
+        self.queue_live_update(preview=True, estimate=True)
 
     def update_elements_state(self) -> None:
         source = self.vars["source"].get()
@@ -1871,6 +1883,7 @@ class DesktopApp(tk.Tk):
 
     def schedule_preview(self, delay_ms: int = 350) -> None:
         self.sync_view_area(update_estimate=False)
+        self.update_inkhud_flash_bars()
         self.preview_render_id += 1
         self.preview_cancel.set()
         self.cancel_preview_prefetch()
@@ -1964,7 +1977,7 @@ class DesktopApp(tk.Tk):
                 avail_kb = available / 1024
                 pct = (tile_bytes / available) * 100
                 bound_tag = "≤ " if upper_bound else ""
-                size_text = f"{bound_tag}{kb:.0f} / {avail_kb:.0f} KB ({bound_tag}{pct:.0f}%)"
+                size_text = f"{bound_tag}{kb:.1f} / {avail_kb:.0f} KB ({bound_tag}{pct:.1f}%)"
 
             # Label left of bar
             c.create_text(0, y0 + bar_h // 2, anchor="w", text=label,
@@ -2053,189 +2066,233 @@ class DesktopApp(tk.Tk):
             combo.grid(row=3 + band * 3, column=col, padx=(0, 4), pady=(0, 4))
             combo.bind("<<ComboboxSelected>>", lambda _e, f=on_grid: f())
 
+    def prepare_inkhud_job(self, job: dict) -> dict:
+        """Snapshot the exact export selection and overlays on the Tk thread."""
+        job = dict(job)
+        if job["mode"] == "inkhud2":
+            specs = []
+            tiles = tuple((z, x, y) for z in sorted(self.inkhud2_selected_tiles)
+                          for x, y in sorted(self.inkhud2_selected_tiles[z]))
+        else:
+            specs = []
+            for z in job["zooms"]:
+                g = self._grid_for_zoom(z)
+                x, y = self._inkhud_grid_origin(job["preview_lon"], job["preview_lat"], z, g)
+                n = 2 ** z
+                west, north = self.world_pixel_to_lon_lat(x * 256, y * 256, z)
+                # Retain the unwrapped east edge when a grid crosses the dateline.
+                east = (x + g) / n * 360 - 180 - 1e-6
+                _, south = self.world_pixel_to_lon_lat(x * 256, (y + g) * 256, z)
+                specs.append({"zoom": z, "tx": x, "ty": y, "grid": g,
+                              "bbox": {"west": west, "south": south + 1e-6,
+                                       "east": east, "north": north}})
+            tiles = tuple((s["zoom"], s["tx"] + dx, s["ty"] + dy)
+                          for s in specs for dx in range(s["grid"]) for dy in range(s["grid"]))
+
+        overlay = DesktopApp.__new__(DesktopApp)
+        overlay.markers = [dict(marker) for marker in self.markers]
+        # Parsed GeoJSON primitives are immutable; layer controls are copied.
+        for layer in self.geojson_layers:
+            if "_inkhud_geometry_key" not in layer:
+                layer["_inkhud_geometry_key"] = hashlib.sha256(
+                    json.dumps(layer["primitives"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).digest()
+        overlay.geojson_layers = [dict(layer) for layer in self.geojson_layers]
+        overlay._icon_cache = self._icon_cache
+        overlay._geojson_label_cache = self._geojson_label_cache
+        try:
+            label_range = tuple(sorted((int(self.vars["geojson_label_min_zoom"].get()),
+                                        int(self.vars["geojson_label_max_zoom"].get()))))
+        except ValueError:
+            label_range = (0, 99)
+        overlay._geojson_label_zoom_in_range = lambda z: label_range[0] <= z <= label_range[1]
+        overlay_key = (tuple(tuple(sorted(marker.items())) for marker in overlay.markers),
+                       tuple((layer["_inkhud_geometry_key"], layer["visible"], layer.get("show_labels", True),
+                              layer.get("min_zoom", 0), layer.get("max_zoom", 20))
+                             for layer in overlay.geojson_layers), label_range)
+        job["inkhud_tiles"] = tiles
+        job["inkhud_specs"] = specs
+        job["inkhud_overlay"] = overlay
+        job["inkhud_overlay_key"] = overlay_key
+        job["inkhud_size_key"] = self.inkhud_size_key(job)
+        return job
+
+    @staticmethod
+    def inkhud_size_key(job: dict) -> tuple:
+        return (job["mode"], job["source"], job.get("urlTemplate"), job["style"],
+                job["inkhud_tiles"], tuple(s["grid"] for s in job["inkhud_specs"]),
+                tuple(sorted(job["elements"]["include"])), job["contrast"], job["brightness"],
+                job["inkhud_overlay_key"])
+
     def update_inkhud_flash_bars(self) -> None:
         mode = self.vars["mode"].get()
-        if mode == "inkhud":
-            try:
-                min_zoom = int(self.vars["min_zoom"].get())
-                max_zoom = int(self.vars["max_zoom"].get())
-            except ValueError:
-                return
-            active_zooms = [z for z in range(min_zoom, max_zoom + 1) if z not in self.inkhud_omit_zooms]
-            num_zooms = len(active_zooms)
-            grids = {self._grid_for_zoom(z) for z in active_zooms}
-            if len(grids) == 1:
-                g = next(iter(grids)) if grids else self._global_grid()
-                grid_desc = f"{g}×{g}"
-            else:
-                total_tiles = sum(self._grid_for_zoom(z) ** 2 for z in active_zooms)
-                grid_desc = f"mixed grids, {total_tiles} tiles"
-            if self._inkhud_bytes_per_tile is not None:
-                estimated = self._inkhud_bytes_per_tile
-                self.draw_flash_bars(estimated, upper_bound=True)
-                label = f"InkHUD: {num_zooms} zoom(s) {grid_desc} — ≈{estimated // 1024} KB"
-            else:
-                self.draw_flash_bars(0, calculating=True)
-                label = f"InkHUD: {num_zooms} zoom(s) {grid_desc} — calculating…"
-            self.vars["tile_count"].set(label)
-            self._schedule_inkhud_sample()
-        elif mode == "inkhud2":
-            total = sum(len(v) for v in self.inkhud2_selected_tiles.values())
-            estimated = total * 1500
-            zoom_count = sum(1 for v in self.inkhud2_selected_tiles.values() if v)
-            self.draw_flash_bars(estimated, upper_bound=True)
-            self.vars["tile_count"].set(f"InkHUD2: {total} tile(s) across {zoom_count} zoom(s) — ≈{estimated // 1024} KB (LZ4 est.)")
+        if mode not in ("inkhud", "inkhud2"):
+            if self._inkhud_sample_cancel is not None:
+                self._inkhud_sample_cancel.set()
+            if self._inkhud_sample_after_id is not None:
+                self.after_cancel(self._inkhud_sample_after_id)
+                self._inkhud_sample_after_id = None
+            self._inkhud_sample_job_key = None
+            return
+        self._schedule_inkhud_sample()
+        completed, count = self._inkhud_size_progress
+        name = "InkHUD2" if mode == "inkhud2" else "InkHUD"
+        size = self._inkhud_bytes_per_tile
+        if size is not None:
+            self.draw_flash_bars(size)
+            label = f"{name}: {count:,} tiles — {size:,} bytes"
+        elif self._inkhud_size_error:
+            self.draw_flash_bars(0, calculating=True)
+            label = f"{name}: size unavailable — click Refresh to retry"
+        else:
+            self.draw_flash_bars(0, calculating=True)
+            label = f"{name}: calculating {completed:,} / {count:,} tiles…"
+        self.vars["tile_count"].set(label)
 
     def _pause_inkhud_sample_for_interaction(self) -> None:
-        """Stop any in-progress flash-estimate worker immediately so it stops
-        competing with the UI thread for the GIL while the user is actively
-        zooming/dragging, then re-arm the debounce so a fresh sample gets
-        scheduled once the interaction settles — same as any other change."""
-        if self.vars["mode"].get() != "inkhud":
-            return
         if self._inkhud_sample_cancel is not None:
             self._inkhud_sample_cancel.set()
-        if self._inkhud_sample_after_id:
+        if self._inkhud_sample_after_id is not None:
             self.after_cancel(self._inkhud_sample_after_id)
             self._inkhud_sample_after_id = None
-        self._inkhud_sample_job_key = None
-        self._schedule_inkhud_sample()
+        # Completed results remain valid when navigation stays in the same export grid.
+        if self._inkhud_bytes_per_tile is None:
+            self._inkhud_sample_job_key = None
 
     def _schedule_inkhud_sample(self) -> None:
-        """Debounce: wait 900 ms after the last settings change, then sample tiles for the flash estimate."""
         try:
-            job = self.build_job()
-            key = (tuple(job["zooms"]), self.vars["inkhud_grid"].get(),
-                   tuple(sorted(self.inkhud_zoom_grids.items())),
-                   round(self.map_center_lat, 5), round(self.map_center_lon, 5),
-                   job["contrast"], job["brightness"],
-                   str(job.get("elements", {})))
-        except Exception:
+            job = self.prepare_inkhud_job(self.build_job())
+            key = job["inkhud_size_key"]
+        except (ValueError, tk.TclError):
             return
         if key == self._inkhud_sample_job_key:
-            return  # same settings — cached or worker already running for this key
+            return
+        self._pause_inkhud_sample_for_interaction()
         self._inkhud_sample_job_key = key
         self._inkhud_bytes_per_tile = None
-        # Cancel any running worker so it stops competing for the GIL
-        if self._inkhud_sample_cancel is not None:
-            self._inkhud_sample_cancel.set()
-        if self._inkhud_sample_after_id:
-            self.after_cancel(self._inkhud_sample_after_id)
-        self._inkhud_sample_after_id = self.after(900, lambda: self._run_inkhud_sample(key, job))
+        self._inkhud_size_error = False
+        self._inkhud_size_progress = (0, len(job["inkhud_tiles"]))
+        if not job["inkhud_tiles"]:
+            self._inkhud_bytes_per_tile = 0
+            return
+        self._inkhud_sample_after_id = self.after(0 if self.inkhud_tiles_cached(job) else 350,
+                                                  lambda: self._run_inkhud_sample(key, job))
+
+    def inkhud_tiles_cached(self, job: dict) -> bool:
+        return all(self._preview_cache_get(
+            self.inkhud_tile_cache, self.inkhud_export_tile_key(cli.Tile(z, x, y), job)) is not None
+            for z, x, y in job["inkhud_tiles"])
+
+    @staticmethod
+    def inkhud_export_tile_key(tile: cli.Tile, job: dict) -> tuple:
+        return DesktopApp.preview_tile_key(tile, job) + (job["inkhud_overlay_key"],)
+
+    @staticmethod
+    def pack_inkhud_pixels(image) -> bytes:
+        import numpy as np
+        grouped = (np.asarray(image) == 0).reshape(256, 32, 8)
+        return np.packbits(grouped, axis=2, bitorder="little").squeeze(-1).T.tobytes()
+
+    def render_inkhud_export_tile(self, tile: cli.Tile, job: dict, cancel=None) -> bytes | None:
+        """One pixel/packing path shared by size calculation and both InkHUD exports."""
+        from PIL import Image
+
+        if cancel is not None and cancel.is_set():
+            return None
+        key = self.inkhud_export_tile_key(tile, job)
+        raw = self._preview_cache_get(self.inkhud_tile_cache, key)
+        if raw is not None:
+            return raw
+        overlay = job["inkhud_overlay"]
+        image = None
+        if not overlay.markers and not overlay.geojson_layers:
+            image = self._preview_cache_get(self.preview_processed_cache, self.preview_tile_key(tile, job))
+        if image is None:
+            if job["source"] == "openfreemap-vector":
+                rgba = self.render_preview_vector_tile(tile, job).convert("RGBA")
+            else:
+                rgba = self.render_preview_raster_tile(tile, job).convert("RGBA")
+            rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+            if cancel is not None and cancel.is_set():
+                return None
+            overlay._draw_geojson_on_tile(rgb, tile.z, tile.x, tile.y)
+            overlay._draw_markers_on_tile(rgb, tile.z, tile.x, tile.y)
+            image = cli.inkhud_process(rgb, float(job["contrast"]), float(job["brightness"]),
+                                       protect_land="land" in job["elements"]["include"])
+        raw = self.pack_inkhud_pixels(image.convert("L"))
+        self._preview_cache_put(self.inkhud_tile_cache, key, raw, INKHUD_TILE_CACHE_SIZE)
+        return raw
+
+    def calculate_inkhud_size(self, job: dict, cancel: threading.Event, progress=None) -> int | None:
+        positions = iter(job["inkhud_tiles"])
+        pending = {}
+        tile_data = []
+        last_progress = 0.0
+        try:
+            while True:
+                if cancel.is_set():
+                    return None
+                while len(pending) < INKHUD_SIZE_WORKERS:
+                    position = next(positions, None)
+                    if position is None:
+                        break
+                    z, x, y = position
+                    future = self.inkhud_size_executor.submit(self.render_inkhud_export_tile,
+                                                              cli.Tile(z=z, x=x, y=y), job, cancel)
+                    pending[future] = position
+                if not pending:
+                    break
+                done, _ = wait(pending, timeout=0.025, return_when=FIRST_COMPLETED)
+                for future in done:
+                    position = pending.pop(future)
+                    raw = future.result()
+                    if raw is None or cancel.is_set():
+                        return None
+                    tile_data.append((*position, raw))
+                if done and progress is not None and time.monotonic() - last_progress >= 0.1:
+                    progress(len(tile_data))
+                    last_progress = time.monotonic()
+        finally:
+            for future in pending:
+                future.cancel()
+        if cancel.is_set():
+            return None
+        tile_data.sort(key=lambda item: item[:3])
+        specs = job["inkhud_specs"]
+        uniform = specs and len({s["grid"] for s in specs}) == 1
+        payloads = self._prepare_tile_payloads(tile_data)
+        return self._inkhud_storage_bytes(tile_data, payloads, specs if uniform else None)
 
     def _run_inkhud_sample(self, key: tuple, job: dict) -> None:
-        import threading
         self._inkhud_sample_after_id = None
         if key != self._inkhud_sample_job_key:
             return
-        if self.map_drag_start is not None or (self.preview_thread and self.preview_thread.is_alive()):
-            self._inkhud_sample_after_id = self.after(300, lambda: self._run_inkhud_sample(key, job))
+        interacting = self.map_drag_start is not None or (self.preview_thread and self.preview_thread.is_alive())
+        if interacting and not self.inkhud_tiles_cached(job):
+            self._inkhud_sample_after_id = self.after(150, lambda: self._run_inkhud_sample(key, job))
             return
         cancel = threading.Event()
         self._inkhud_sample_cancel = cancel
 
-        def _center_tile(zoom, bbox):
-            import math as _math
-            center_lat = (bbox.north + bbox.south) / 2
-            center_lon = (bbox.west + bbox.east) / 2
-            n = 2 ** zoom
-            tx = int((center_lon + 180) / 360 * n)
-            lat_rad = _math.radians(center_lat)
-            ty = int((1 - _math.log(_math.tan(lat_rad) + 1 / _math.cos(lat_rad)) / _math.pi) / 2 * n)
-            return cli.Tile(z=zoom, x=max(0, min(n - 1, tx)), y=max(0, min(n - 1, ty)))
-
-        def _compress_tile(tile, job):
-            import numpy as np
-            protect_land = "land" in set(job.get("elements", {}).get("include", []))
-            rgb = cli.render_openfreemap_image(tile, cli.DEFAULT_USER_AGENT, 30, 3,
-                                               job.get("elements", {}).get("include", []),
-                                               job.get("style"))
-            bw = cli.inkhud_process(rgb, float(job["contrast"]), float(job["brightness"]),
-                                    protect_land=protect_land)
-            # Vectorized bit-packing, byte-for-byte identical to the old getpixel() loop
-            # (column-major, LSB-first) — that loop's 65536 Python-level calls per tile
-            # held the GIL long enough to freeze the UI while this ran on its thread.
-            grouped = (np.asarray(bw) == 0).reshape(256, 32, 8)
-            raw = np.packbits(grouped, axis=2, bitorder="little").squeeze(-1).T.tobytes()
-            return self._encode_inkhud_tile(raw)
-
         def worker():
             try:
-                zoom_grids = {z: self._grid_for_zoom(z) for z in job["zooms"]}
-                uniform_grid = len(set(zoom_grids.values())) == 1
-                total_payload_bytes = 0
-                seen_payloads: set[bytes] = set()
-                compressed_sizes: list[int] = []
-                block_zooms: list[int] = []
-                block_tx: list[int] = []
-                block_ty: list[int] = []
-                tile_zooms: list[int] = []
-                tile_tx: list[int] = []
-                tile_ty: list[int] = []
-                # Rendering + compressing every tile in every zoom's grid is the whole
-                # export — far too heavy for a live estimate (e.g. 9 zooms × 4×4 = 144
-                # renders). Instead render only a few tiles per zoom and extrapolate to
-                # the full grid. The flash bars already show "≤" (upper bound), so we
-                # skip dedup here and scale by tile count.
-                SAMPLE_PER_ZOOM = 3
-                for z in job["zooms"]:
-                    if cancel.is_set():
-                        return
-                    g = zoom_grids[z]
-                    origin_tile = _center_tile(z, cli.BBox(**job["bbox"]))
-                    x0 = origin_tile.x - g // 2
-                    y0 = origin_tile.y - g // 2
-                    n = 2 ** z
-                    block_zooms.append(z)
-                    block_tx.append(max(0, min(n - 1, x0)))
-                    block_ty.append(max(0, min(n - 1, y0)))
-                    # Enumerate the full grid coords (cheap — used for tile count and
-                    # metadata type widths); only a small sample is actually rendered.
-                    coords = []
-                    for dx in range(g):
-                        for dy in range(g):
-                            tx = max(0, min(n - 1, x0 + dx))
-                            ty = max(0, min(n - 1, y0 + dy))
-                            tile_zooms.append(z)
-                            tile_tx.append(tx)
-                            tile_ty.append(ty)
-                            coords.append((tx, ty))
-                    if len(coords) <= SAMPLE_PER_ZOOM:
-                        sample = coords
-                    else:
-                        step = len(coords) / SAMPLE_PER_ZOOM
-                        sample = [coords[int(i * step)] for i in range(SAMPLE_PER_ZOOM)]
-                    lz4_sizes: list[int] = []
-                    for tx, ty in sample:
-                        if cancel.is_set():
-                            return
-                        kind, payload = _compress_tile(cli.Tile(z=z, x=tx, y=ty), job)
-                        if kind == self.INKHUD_TILE_KIND_LZ4:
-                            lz4_sizes.append(len(payload))
-                    # Extrapolate this zoom's payload to the full grid (upper bound).
-                    if lz4_sizes:
-                        avg = sum(lz4_sizes) / len(lz4_sizes)
-                        frac_lz4 = len(lz4_sizes) / len(sample)
-                        est_lz4_tiles = int(round(g * g * frac_lz4))
-                        total_payload_bytes += int(avg * est_lz4_tiles)
-                        compressed_sizes.extend(lz4_sizes)
-                if uniform_grid:
-                    g = next(iter(zoom_grids.values()))
-                    total_bytes = self._estimate_grid_storage_bytes(
-                        block_zooms, block_tx, block_ty, g, total_payload_bytes, compressed_sizes)
-                else:
-                    total_bytes = self._estimate_sparse_storage_bytes(
-                        tile_zooms, tile_tx, tile_ty, total_payload_bytes, compressed_sizes)
-                self.after(0, lambda: self._apply_inkhud_sample(key, total_bytes))
-            except Exception:
-                pass
+                def progress(done):
+                    self.preview_results.put(("inkhud-progress", key, done, None))
+                size = self.calculate_inkhud_size(job, cancel, progress)
+                if size is not None and not cancel.is_set():
+                    self.preview_results.put(("inkhud-size", key, size, None))
+            except Exception as exc:
+                if not cancel.is_set():
+                    self.preview_results.put(("inkhud-error", key, str(exc), None))
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True, name="tile-size").start()
 
     def _apply_inkhud_sample(self, key: tuple, total_bytes: int) -> None:
         if key != self._inkhud_sample_job_key:
             return
         self._inkhud_bytes_per_tile = total_bytes
+        count = self._inkhud_size_progress[1]
+        self._inkhud_size_progress = (count, count)
         self.update_inkhud_flash_bars()
 
     def estimate_tiles(self, show_errors: bool = True, update_bars: bool = False) -> None:
@@ -2258,6 +2315,9 @@ class DesktopApp(tk.Tk):
             self.draw_flash_bars(tile_count * 256 * 256 // 8)
 
     def refresh_preview(self) -> None:
+        if self._inkhud_size_error:
+            self._inkhud_sample_job_key = None
+            self.update_inkhud_flash_bars()
         if self.preview_after_id is not None:
             self.after_cancel(self.preview_after_id)
         self.preview_after_id = None
@@ -2295,6 +2355,19 @@ class DesktopApp(tk.Tk):
         while not self.preview_results.empty():
             result = self.preview_results.get_nowait()
             kind, render_id, image, job = result
+            if kind.startswith("inkhud-"):
+                if render_id != self._inkhud_sample_job_key:
+                    continue
+                if kind == "inkhud-size":
+                    self._apply_inkhud_sample(render_id, image)
+                elif kind == "inkhud-progress":
+                    self._inkhud_size_progress = (image, self._inkhud_size_progress[1])
+                    self.update_inkhud_flash_bars()
+                elif kind == "inkhud-error":
+                    self._inkhud_size_error = True
+                    self.messages.put(f"\nMap size calculation failed: {image}\n")
+                    self.update_inkhud_flash_bars()
+                continue
             if render_id != self.preview_render_id:
                 continue
             if kind == "image":
@@ -2463,11 +2536,11 @@ class DesktopApp(tk.Tk):
                 cache.move_to_end(key)
             return image
 
-    def _preview_cache_put(self, cache: OrderedDict, key: tuple, image) -> None:
+    def _preview_cache_put(self, cache: OrderedDict, key: tuple, image, limit: int = PREVIEW_CACHE_TILES) -> None:
         with self.preview_cache_lock:
             cache[key] = image
             cache.move_to_end(key)
-            while len(cache) > PREVIEW_CACHE_TILES:
+            while len(cache) > limit:
                 cache.popitem(last=False)
 
     def draw_preview_attribution(self, canvas, pad: int = 0, viewport_width: int | None = None,
@@ -2613,7 +2686,11 @@ class DesktopApp(tk.Tk):
 
     @staticmethod
     def _compress_inkhud_lz4(raw: bytes | bytearray | list[int]) -> bytes:
-        raw_bytes = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+        return DesktopApp._cached_inkhud_lz4(bytes(raw))
+
+    @staticmethod
+    @lru_cache(maxsize=INKHUD_TILE_CACHE_SIZE)
+    def _cached_inkhud_lz4(raw_bytes: bytes) -> bytes:
         return lz4.block.compress(
             raw_bytes,
             mode=DesktopApp.INKHUD_LZ4_MODE,
@@ -2705,59 +2782,17 @@ class DesktopApp(tk.Tk):
         return total_payload_bytes if unique_payloads else 1
 
     @staticmethod
-    def _estimate_grid_storage_bytes(block_zooms: list[int], block_tx: list[int], block_ty: list[int], grid_size: int, total_payload_bytes: int, compressed_sizes: list[int]) -> int:
-        tile_count = len(block_zooms) * grid_size * grid_size
-        count_type = DesktopApp._tile_count_type(tile_count)
-        block_zoom_type = DesktopApp._smallest_uint_type(block_zooms)
-        block_tx_type = DesktopApp._smallest_uint_type(block_tx)
-        block_ty_type = DesktopApp._smallest_uint_type(block_ty)
-        kind_type = "uint8_t"
-        size_type = DesktopApp._smallest_uint_type(compressed_sizes)
-        offset_type = DesktopApp._smallest_uint_type([total_payload_bytes])
-        payload_storage_bytes = total_payload_bytes if total_payload_bytes else 1
-        return (
-            4  # layout + grid cols + grid rows + block count
-            + DesktopApp._ctype_size(count_type)
-            + len(block_zooms) * (
-                DesktopApp._ctype_size(block_zoom_type)
-                + DesktopApp._ctype_size(block_tx_type)
-                + DesktopApp._ctype_size(block_ty_type)
-            )
-            + tile_count * (
-                DesktopApp._ctype_size(kind_type)
-                + DesktopApp._ctype_size(size_type)
-                + DesktopApp._ctype_size(offset_type)
-            )
-            + payload_storage_bytes
-        )
-
-    @staticmethod
-    def _estimate_sparse_storage_bytes(tile_zooms: list[int], tile_tx: list[int], tile_ty: list[int], total_payload_bytes: int, compressed_sizes: list[int]) -> int:
-        """Flash estimate for the SPARSE layout (explicit per-tile zoom/tx/ty),
-        matching the storage math in _build_tile_header. Used when per-zoom grids
-        differ so the compact GRID layout can't be used."""
-        tile_count = len(tile_zooms)
-        count_type = DesktopApp._tile_count_type(tile_count)
-        zoom_type = DesktopApp._smallest_uint_type(tile_zooms)
-        tx_type = DesktopApp._smallest_uint_type(tile_tx)
-        ty_type = DesktopApp._smallest_uint_type(tile_ty)
-        kind_type = "uint8_t"
-        size_type = DesktopApp._smallest_uint_type(compressed_sizes)
-        offset_type = DesktopApp._smallest_uint_type([total_payload_bytes])
-        payload_storage_bytes = total_payload_bytes if total_payload_bytes else 1
-        return (
-            4  # layout + grid cols + grid rows + block count
-            + DesktopApp._ctype_size(count_type)
-            + tile_count * (
-                DesktopApp._ctype_size(zoom_type)
-                + DesktopApp._ctype_size(tx_type)
-                + DesktopApp._ctype_size(ty_type)
-                + DesktopApp._ctype_size(kind_type)
-                + DesktopApp._ctype_size(size_type)
-                + DesktopApp._ctype_size(offset_type)
-            )
-            + payload_storage_bytes
-        )
+    def _inkhud_storage_bytes(tile_data, payloads: dict, zoom_specs=None) -> int:
+        """Exact declared map-data bytes, using the exporter's deduplicated offsets."""
+        if zoom_specs is not None:
+            positions = [[int(spec[name]) for spec in zoom_specs] for name in ("zoom", "tx", "ty")]
+        else:
+            positions = [[int(tile[index]) for tile in tile_data] for index in (0, 1, 2)]
+        arrays = positions + [payloads["tile_kinds"], payloads["compressed_sizes"], payloads["tile_offsets"]]
+        return (4 + DesktopApp._ctype_size(DesktopApp._tile_count_type(len(tile_data)))
+                + sum(len(values) * DesktopApp._ctype_size(DesktopApp._smallest_uint_type(values))
+                      for values in arrays)
+                + DesktopApp._payload_storage_bytes(payloads["unique_payloads"], payloads["total_payload_bytes"]))
 
     @staticmethod
     def _build_tile_header(tile_data: list[tuple[int, int, int, list[int]]], style: str, label: str, extra_comments: list[str] | None = None) -> tuple[str, int]:
@@ -2793,19 +2828,7 @@ class DesktopApp(tk.Tk):
         size_type = DesktopApp._smallest_uint_type(compressed_sizes)
         offset_type = DesktopApp._smallest_uint_type(tile_offsets)
         deduped_tiles = compressed_tile_count - len(unique_payloads)
-        total_bytes = (
-            4  # layout + grid cols + grid rows + block count
-            + DesktopApp._ctype_size(count_type)
-            + len(tile_data) * (
-                DesktopApp._ctype_size(zoom_type)
-                + DesktopApp._ctype_size(tx_type)
-                + DesktopApp._ctype_size(ty_type)
-                + DesktopApp._ctype_size(kind_type)
-                + DesktopApp._ctype_size(size_type)
-                + DesktopApp._ctype_size(offset_type)
-            )
-            + DesktopApp._payload_storage_bytes(unique_payloads, total_payload_bytes)
-        )
+        total_bytes = DesktopApp._inkhud_storage_bytes(tile_data, payloads)
 
         lines = [
             "#pragma once",
@@ -2944,21 +2967,7 @@ class DesktopApp(tk.Tk):
         size_type = DesktopApp._smallest_uint_type(compressed_sizes)
         offset_type = DesktopApp._smallest_uint_type(tile_offsets)
         deduped_tiles = compressed_tile_count - len(unique_payloads)
-        total_bytes = (
-            4  # layout + grid cols + grid rows + block count
-            + DesktopApp._ctype_size(count_type)
-            + len(zoom_specs) * (
-                DesktopApp._ctype_size(block_zoom_type)
-                + DesktopApp._ctype_size(block_tx_type)
-                + DesktopApp._ctype_size(block_ty_type)
-            )
-            + len(tile_data) * (
-                DesktopApp._ctype_size(kind_type)
-                + DesktopApp._ctype_size(size_type)
-                + DesktopApp._ctype_size(offset_type)
-            )
-            + DesktopApp._payload_storage_bytes(unique_payloads, total_payload_bytes)
-        )
+        total_bytes = DesktopApp._inkhud_storage_bytes(tile_data, payloads, zoom_specs)
 
         lines = [
             "#pragma once",
@@ -3379,42 +3388,14 @@ class DesktopApp(tk.Tk):
             return
 
         self.apply_inkhud_defaults_if_unchanged()
-        clat = self.map_center_lat
-        clng = self.map_center_lon
-
         try:
-            min_zoom = int(self.vars["min_zoom"].get())
-            max_zoom = int(self.vars["max_zoom"].get())
-        except ValueError:
-            min_zoom = max_zoom = self.map_zoom
-
-        # Compute per-zoom tile origins and bboxes (gxg grid centered on map center).
-        # Each zoom can carry its own grid size (self.inkhud_zoom_grids override).
-        zoom_specs = []
-        eps = 1e-6
-        for z in range(min_zoom, max_zoom + 1):
-            if z in self.inkhud_omit_zooms:
-                continue
-            g = self._grid_for_zoom(z)
-            tx, ty = self._inkhud_grid_origin(clng, clat, z, g, anchor_z=max_zoom)
-            tx, ty = int(tx), int(ty)
-            n = 2**z
-            west  = tx / n * 360 - 180
-            east  = (tx + g) / n * 360 - 180 - eps
-            north = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * ty / n))))
-            south = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (ty + g) / n)))) + eps
-            zoom_specs.append({"zoom": z, "tx": tx, "ty": ty, "grid": g,
-                                "bbox": {"west": west, "south": south, "east": east, "north": north}})
-
-        # Build a combined job covering all zooms with the widest bbox (min_zoom)
-        try:
-            job = self.build_job()
+            job = self.prepare_inkhud_job(self.build_job())
             self.validate_export(job)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Cannot export", str(exc))
             return
-        job["bbox"]   = zoom_specs[0]["bbox"]
-        job["zooms"]  = [z for z in range(min_zoom, max_zoom + 1) if z not in self.inkhud_omit_zooms]
+        zoom_specs = job["inkhud_specs"]
+        job["bbox"] = zoom_specs[0]["bbox"]
         job["layout"] = DESKTOP_TILE_LAYOUT
 
         # Ask where to save MapTile.h (or MapTile.bin for the SD card)
@@ -3452,7 +3433,6 @@ class DesktopApp(tk.Tk):
         self.export_button.configure(state="disabled")
         self.progress_bar.grid()
         self.cancel_button.grid()
-        self._last_zoom_specs = zoom_specs
         self.export_thread = threading.Thread(
             target=self._run_inkhud_export,
             args=(job, zoom_specs, Path(save_path), self._cancel_event, binary),
@@ -3483,7 +3463,7 @@ class DesktopApp(tk.Tk):
                 south = min(south, ss) if south is not None else ss
 
         try:
-            job = self.build_job()
+            job = self.prepare_inkhud_job(self.build_job())
             job["bbox"]  = {"west": west, "south": south, "east": east, "north": north}
             job["zooms"] = all_zooms
             self.validate_export(job)
@@ -3535,53 +3515,32 @@ class DesktopApp(tk.Tk):
         self.export_thread.start()
 
     def _run_inkhud2_export(self, job: dict[str, Any], selected: dict[int, set[tuple[int, int]]], save_path: Path, cancel_event: threading.Event | None = None, binary: bool = False) -> None:
-        from PIL import Image
-
         style = job["style"]
         # Flatten to sorted list: (zoom, tx, ty)
         tile_list = [(z, tx, ty) for z in sorted(selected) for tx, ty in sorted(selected[z])]
 
         try:
-            with tempfile.TemporaryDirectory(prefix="inkhud2-export-") as temp_dir:
-                temp_out = Path(temp_dir)
-                writer = QueueWriter(self.messages)
-                # Download raw RGB tiles; inkhud_process handles all bw conversion itself
-                download_job = dict(job)
-                download_job["mode"] = "original"
-                download_job["brightness"] = 1.0
-                download_job["contrast"] = 1.0
-                with redirect_stdout(writer):
-                    exit_code = cli.download_tiles(
-                        download_job, temp_out, cancel_event=cancel_event,
-                        rate_limit=DESKTOP_RATE_LIMIT_SECONDS, print_fn=lambda s: writer.write(s + "\n"),
-                    )
-                if exit_code == 2:
-                    self.after(0, self.finish_export_cancelled)
-                    return
-                if exit_code:
-                    raise RuntimeError(f"Tile download failed (exit code {exit_code})")
-
-                # Convert each tile individually to 1-bit
-                tile_data: list[tuple[int, int, int, list[int]]] = []  # (zoom, tx, ty, raw)
-                for i, (z, tx, ty) in enumerate(tile_list):
+            tile_data = []
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                futures = {executor.submit(self.render_inkhud_export_tile,
+                                           cli.Tile(z=z, x=x, y=y), job, cancel_event): (z, x, y)
+                           for z, x, y in tile_list}
+                while futures:
                     if cancel_event and cancel_event.is_set():
+                        for future in futures:
+                            future.cancel()
                         self.after(0, self.finish_export_cancelled)
                         return
-                    tile_path = temp_out / "tiles" / style / str(z) / str(tx) / f"{ty}.png"
-                    rgb = Image.open(tile_path).convert("RGB") if tile_path.exists() else Image.new("RGB", (256, 256), (255, 255, 255))
-                    self._draw_geojson_on_tile(rgb, z, tx, ty)
-                    self._draw_markers_on_tile(rgb, z, tx, ty)
-                    bw = cli.inkhud_process(rgb, float(job["contrast"]), float(job["brightness"]), protect_land="land" in set(job.get("elements", {}).get("include", [])))
-                    raw: list[int] = []
-                    for bx in range(32):
-                        for y in range(256):
-                            byte = 0
-                            for bit in range(8):
-                                if bw.getpixel((bx * 8 + bit, y)) == 0:
-                                    byte |= 1 << bit
-                            raw.append(byte)
-                    tile_data.append((z, tx, ty, raw))
-                    self.messages.put(f"  [{i+1}/{len(tile_list)}] z{z}/{tx}/{ty}: {len(raw):,} bytes\n")
+                    done, _ = wait(futures, timeout=0.05, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        position = futures.pop(future)
+                        raw = future.result()
+                        if raw is None:
+                            self.after(0, self.finish_export_cancelled)
+                            return
+                        tile_data.append((*position, raw))
+                        self.messages.put(f"  [{len(tile_data)}/{len(tile_list)}] tiles rendered\n")
+            tile_data.sort(key=lambda tile: tile[:3])
 
             if binary:
                 data = self._build_tile_binary(tile_data)
@@ -3598,7 +3557,8 @@ class DesktopApp(tk.Tk):
             else:
                 save_path.write_text(header, encoding="utf-8")
                 saved_name = "MapTile.h"
-            self.messages.put(f"__TILE_TOTAL_BYTES__:{total_bytes}\n")
+            flash_bytes = self._inkhud_storage_bytes(tile_data, self._prepare_tile_payloads(tile_data))
+            self.preview_results.put(("inkhud-size", job["inkhud_size_key"], flash_bytes, None))
             self.messages.put(f"\n{saved_name} saved to: {save_path}\n")
             self.after(0, self.finish_export_success)
             if binary:
@@ -3627,10 +3587,8 @@ class DesktopApp(tk.Tk):
         return cli.inkhud_process(rgb_image, contrast, brightness)
 
     def _run_inkhud_export(self, job: dict[str, Any], zoom_specs: list[dict], save_path: Path, cancel_event: threading.Event | None = None, binary: bool = False) -> None:
-        from PIL import Image, ImageEnhance, ImageFilter
-
-        clat = self.map_center_lat
-        clng = self.map_center_lon
+        clat = job["preview_lat"]
+        clng = job["preview_lon"]
         # Each zoom carries its own grid size (spec["grid"]). When they all match,
         # the compact GRID layout is used; when they differ, the exporter falls back
         # to the SPARSE layout (explicit per-tile origins), which the firmware reads
@@ -3638,41 +3596,15 @@ class DesktopApp(tk.Tk):
         grid_sizes = {int(spec["grid"]) for spec in zoom_specs}
         uniform_grid = len(grid_sizes) == 1
         style = job["style"]
-        min_zoom = zoom_specs[0]["zoom"]
-        max_zoom = zoom_specs[-1]["zoom"]
-
         try:
-            import numpy as np
             from concurrent.futures import ThreadPoolExecutor, as_completed as futures_as_completed
 
-            protect_land = "land" in set(job.get("elements", {}).get("include", []))
-            contrast = float(job["contrast"])
-            brightness = float(job["brightness"])
-            include_elements = job.get("elements", {}).get("include", [])
-            total_tiles = sum(int(spec["grid"]) ** 2 for spec in zoom_specs)
+            total_tiles = len(job["inkhud_tiles"])
             completed_count = 0
 
             def process_tile(z, tx, ty):
-                if cancel_event and cancel_event.is_set():
-                    return None
-                try:
-                    rgb = cli.render_openfreemap_image(
-                        cli.Tile(z=z, x=tx, y=ty), cli.DEFAULT_USER_AGENT, 30, 3,
-                        include_elements, style,
-                    )
-                except Exception:
-                    rgb = Image.new("RGB", (256, 256), (255, 255, 255))
-                self._draw_geojson_on_tile(rgb, z, tx, ty)
-                self._draw_markers_on_tile(rgb, z, tx, ty)
-                bw = cli.inkhud_process(rgb, contrast, brightness, protect_land=protect_land)
-                arr = np.array(bw, dtype=np.uint8)  # (H=256, W=256), arr[y,x]
-                bits = (arr == 0).astype(np.uint8)  # 1 where black
-                # Transpose to (x, y) then reshape to (32 col-blocks, 8 bits, 256 rows)
-                bits_col = bits.T.reshape(32, 8, 256)  # bits_col[bx, bit, y]
-                shifts = np.array([1 << b for b in range(8)], dtype=np.uint8)
-                packed = (bits_col * shifts[:, np.newaxis]).sum(axis=1).astype(np.uint8)  # (32, 256)
-                raw = packed.flatten().tolist()  # raw[bx*256 + y]
-                return (z, tx, ty, raw)
+                raw = self.render_inkhud_export_tile(cli.Tile(z=z, x=tx, y=ty), job, cancel_event)
+                return (z, tx, ty, raw) if raw is not None else None
 
             self.messages.put(f"Rendering {total_tiles} tiles across {len(zoom_specs)} zoom(s)...\n")
             tile_data: list[tuple[int, int, int, list[int]]] = []
@@ -3737,7 +3669,9 @@ class DesktopApp(tk.Tk):
             else:
                 save_path.write_text(header, encoding="utf-8")
                 saved_name = "MapTile.h"
-            self.messages.put(f"__TILE_TOTAL_BYTES__:{total_bytes}\n")
+            flash_bytes = self._inkhud_storage_bytes(tile_data, self._prepare_tile_payloads(tile_data),
+                                                      zoom_specs if uniform_grid else None)
+            self.preview_results.put(("inkhud-size", job["inkhud_size_key"], flash_bytes, None))
             self.messages.put(f"\n{saved_name} saved to: {save_path}\n")
             self.after(0, self.finish_export_success)
             if binary:
@@ -3948,6 +3882,7 @@ class DesktopApp(tk.Tk):
             self.after(50, lambda: self.controls_canvas.yview_moveto(scroll_pos))
 
     def refresh_marker_list(self) -> None:
+        self.update_inkhud_flash_bars()
         if not hasattr(self, "marker_list_frame"):
             return
         for w in self.marker_list_frame.winfo_children():
@@ -4473,15 +4408,6 @@ class DesktopApp(tk.Tk):
                 message = self.messages.get_nowait()
             except queue.Empty:
                 break
-            if message.startswith("__TILE_TOTAL_BYTES__:"):
-                actual_bytes = int(message.split(":")[1])
-                self.draw_flash_bars(actual_bytes, upper_bound=False)
-                num_zooms = len(getattr(self, "_last_zoom_specs", []) or [])
-                mode_label = "InkHUD2" if self.vars["mode"].get() == "inkhud2" else "InkHUD"
-                self.vars["tile_count"].set(
-                    f"{mode_label}: {num_zooms} zoom(s) — {actual_bytes // 1024} KB"
-                )
-                continue
             if not self.log.grid_info():
                 self.log.grid()
             self.log.insert("end", message)

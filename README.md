@@ -191,7 +191,7 @@ Buildings and POI are off by default to reduce clutter on e-paper.
 The **Export** section contains:
 
 - Tile count and flash estimate label (updates automatically as settings change).
-- Flash usage bars for four InkHUD targets — ESP32-S3 16 MB, 8 MB, and 4 MB, plus nRF52840 1 MB (shown in InkHUD/InkHUD2 mode). Bars show "Calculating…" while sampling and turn yellow above 60%, red above 85%.
+- Flash usage bars for four InkHUD targets — ESP32-S3 16 MB, 8 MB, and 4 MB, plus nRF52840 1 MB (shown in InkHUD/InkHUD2 mode). Bars show "Calculating…" while measuring the selected tiles and turn yellow above 60%, red above 85%.
 - **Export Tiles** — opens a folder picker, then downloads and renders the tile bundle to the chosen folder.
 - **About** — license and attribution summary.
 - **⬡ Export for InkHUD** — generates `MapTile.h` for firmware inclusion (shown in InkHUD/InkHUD2 mode only).
@@ -322,7 +322,7 @@ Example combinations that fit nRF52840 (~47 KB budget):
 - z14 3×3 ≈ 32 KB — fits with room for a second zoom level
 - z13 2×2 + z14 3×3 ≈ 47 KB — two zoom levels at nRF budget
 
-The flash bars show estimated usage (upper bound). The estimate LZ4-compresses a few sample tiles per zoom and extrapolates to the full grid, running in the background ~1s after settings change. Decoded vector tiles are cached so repeat renders skip the network.
+The flash bars measure the selected tiles using the same compression, deduplication, overlays, and metadata as the firmware export. Changes to map elements recalculate automatically; cached tiles make repeat calculations and exports faster. The byte count measures map data, not the text size of `MapTile.h` or the SD card container; firmware budgets can vary by build.
 
 ### InkHUD vs InkHUD2
 

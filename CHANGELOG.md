@@ -5,7 +5,7 @@
 ### Desktop application
 
 - Desktop defaults to InkHUD, hides Export Tiles in InkHUD modes, and moves About to a small top-right text link.
-- Faster pan and zoom with full-quality previews and prefetching two zoom levels in each direction.
+- Faster pan/zoom with full-quality prefetch; map-element changes refresh cached, export-matched size calculations.
 
 ---
 
