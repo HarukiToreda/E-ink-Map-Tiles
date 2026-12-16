@@ -1,0 +1,9 @@
+{
+  "name": "meshtastic-eink-mapgenerator",
+  "compatibility_date": "2026-10-21",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+  },
+  "previews": {},
+}

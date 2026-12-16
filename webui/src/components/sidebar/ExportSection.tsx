@@ -13,6 +13,7 @@ import type { ExportEstimate, ExportJob, ExportKind, ProjectSession } from "../.
 interface ExportSectionProps {
   session: ProjectSession;
   estimate: ExportEstimate | null;
+  upstreamBytes: number | null;
   estimateError: string | null;
   estimateProgress: TileEstimateProgress | null;
   exportJob: ExportJob | null;
@@ -48,6 +49,7 @@ function ExportLog({ logs }: { logs: string[] }) {
 export function ExportSection({
   session,
   estimate,
+  upstreamBytes,
   estimateError,
   estimateProgress,
   exportJob,
@@ -74,6 +76,12 @@ export function ExportSection({
             ? `${estimate.exact ? "" : "About "}${estimate.tile_count.toLocaleString()} tiles · ${formatBytes(estimate.raw_bytes)} raw tile data total`
             : "No tiles selected"}
         </p>
+        {upstreamBytes !== null && (
+          <p className="section-note">
+            Estimated OpenFreeMap download: about {formatBytes(upstreamBytes)}. Downloads stop at
+            the 250 MB safety limit.
+          </p>
+        )}
         {estimate?.exact && estimate.transition_tile_count > 0 && (
           <p className="section-note">
             Smooth transitions added {estimate.transition_tile_count.toLocaleString()} tiles ·{" "}
@@ -201,12 +209,12 @@ export function ExportSection({
                 </div>
                 <div className="export-action">
                   <button onClick={() => onStartExport("inkhud-binary")}>
-                    Download MapTile.bin (SD Card)
+                    Download SD Card Bundle (.zip)
                   </button>
                   {exportJob?.kind === "inkhud-binary" && exportJob.status === "completed" && (
                     <div className="file-destination">
                       <span>SD card destination</span>
-                      <code>/Map/MapTile.bin</code>
+                      <code>Extract ZIP to SD card root</code>
                     </div>
                   )}
                 </div>
