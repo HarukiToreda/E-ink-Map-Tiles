@@ -411,7 +411,7 @@ class DesktopApp(tk.Tk):
             "min_zoom": tk.StringVar(value="4"),
             "max_zoom": tk.StringVar(value="8"),
             "style": tk.StringVar(value=cli.DEFAULT_STYLE),
-            "mode": tk.StringVar(value="grayscale"),
+            "mode": tk.StringVar(value="inkhud"),
             "brightness": tk.DoubleVar(value=cli.DEFAULT_BRIGHTNESS),
             "contrast": tk.DoubleVar(value=cli.DEFAULT_CONTRAST),
             "threshold": tk.DoubleVar(value=cli.DEFAULT_THRESHOLD),

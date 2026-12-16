@@ -139,7 +139,7 @@ Click **Import GeoJSON...** (below Map Source) to draw points, lines, and polygo
 |---|---|---|
 | Min zoom | 4 (11 in InkHUD/InkHUD2 mode) | |
 | Max zoom | 8 (15 in InkHUD/InkHUD2 mode) | |
-| Mode | `grayscale` | |
+| Mode | `inkhud` | Desktop app and Windows executable |
 | Style | `osm-eink` | |
 | Grid | `4×4` | InkHUD/InkHUD2 only. Options: 1×1, 2×2, 3×3, 4×4, 5×5, 6×6, 8×8 |
 | Brightness | 0.99 | InkHUD defaults to 0.96 |

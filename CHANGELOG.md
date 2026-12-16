@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Desktop application
+
+- The Python/Tk desktop app and Windows `EinkMapTiles.exe` now start in **InkHUD** mode instead of grayscale. Startup applies the existing InkHUD defaults: zoom levels 11–15, brightness and contrast of 0.96, coverage boxes enabled, and Land unchecked.
+
 ---
 
 ## v2.2.0
