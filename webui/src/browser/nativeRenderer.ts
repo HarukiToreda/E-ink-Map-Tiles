@@ -56,14 +56,14 @@ const EINK_COLORS = {
   landcover: COLORS.landcover,
   landuse: COLORS.landuse,
   water: COLORS.water,
-  building: COLORS.building,
-  buildingOutline: COLORS.buildingOutline,
+  building: "#ffffff",
+  buildingOutline: "#000000",
   boundary: COLORS.boundary,
-  roadCasing: "#555555",
-  motorway: "#f8f8f8",
-  majorRoad: "#f8f8f8",
+  roadCasing: "#000000",
+  motorway: "#ffffff",
+  majorRoad: "#ffffff",
   minorRoad: "#ffffff",
-  minorRoadCasing: "#777777",
+  minorRoadCasing: "#000000",
   rail: "#555555",
   path: "#777777",
 } as const;
@@ -189,6 +189,7 @@ function polygons(
   fill: string,
   stroke: string | undefined,
   view: VectorView,
+  strokeWidth = 1,
 ) {
   eachFeature(layer, (feature) => {
     if (feature.type !== 3) return;
@@ -197,7 +198,7 @@ function polygons(
     context.fill("evenodd");
     if (stroke) {
       context.strokeStyle = stroke;
-      context.lineWidth = 1;
+      context.lineWidth = strokeWidth;
       context.stroke();
     }
   });
@@ -311,6 +312,7 @@ function labels(
   placed: Array<[number, number, number, number]>,
   kind: LabelKind,
   view: VectorView,
+  eink: boolean,
 ) {
   const minimum = kind === "place" ? 4 : kind === "water" ? 6 : kind === "road" ? 16 : 13;
   if (!layer || zoom < minimum) return;
@@ -410,6 +412,8 @@ function labels(
                 : 40;
   const fontSize =
     kind === "road" ? (zoom >= 18 ? 9 : 10) : 11 + (zoom >= 12 ? 1 : 0) + (zoom >= 14 ? 1 : 0);
+  const haloWidth = eink ? (kind === "road" ? 4 : 6) : kind === "road" && zoom >= 18 ? 3 : 4;
+  const haloPadding = haloWidth / 2;
   const collisionGap = kind === "road" && zoom >= 18 ? 1 : 3;
   context.font = `500 ${fontSize}px Arial, "Segoe UI", "DejaVu Sans", sans-serif`;
   context.textAlign = "center";
@@ -420,11 +424,11 @@ function labels(
       item.name.length > 28 ? `${item.name.slice(0, 27).replace(/\s+\S*$/, "")}…` : item.name;
     const metrics = context.measureText(name),
       width = metrics.width,
-      height = fontSize + 4;
+      height = fontSize + haloWidth;
     const box: [number, number, number, number] = [
-      item.x - width / 2 - 2,
+      item.x - width / 2 - haloPadding,
       item.y - height / 2,
-      item.x + width / 2 + 2,
+      item.x + width / 2 + haloPadding,
       item.y + height / 2,
     ];
     if (
@@ -443,10 +447,10 @@ function labels(
       )
     )
       continue;
-    context.lineWidth = kind === "road" && zoom >= 18 ? 3 : 4;
+    context.lineWidth = haloWidth;
     context.strokeStyle = "#ffffff";
     context.strokeText(name, item.x, item.y);
-    context.fillStyle = "#111111";
+    context.fillStyle = eink ? "#000000" : "#111111";
     context.fillText(name, item.x, item.y);
     placed.push(box);
   }
@@ -623,24 +627,27 @@ async function renderNativeTileUncached(
         palette.building,
         palette.buildingOutline,
         vectorView,
+        eink ? 2 : 1,
       );
     if (enabled.has("boundaries"))
       lines(context, vector.layers.boundary, palette.boundary, 1, vectorView);
     transportation(context, vector.layers.transportation, tile.z, enabled, eink, vectorView);
     const placed: Array<[number, number, number, number]> = [];
     if (enabled.has("labels")) {
-      labels(context, vector.layers.place, tile.z, placed, "place", vectorView);
-      labels(context, vector.layers.water_name, tile.z, placed, "water", vectorView);
+      labels(context, vector.layers.place, tile.z, placed, "place", vectorView, eink);
+      labels(context, vector.layers.water_name, tile.z, placed, "water", vectorView, eink);
       labels(
         context,
         vector.layers.transportation_name,
         tile.z,
-        tile.z >= 18 ? [] : placed,
+        !eink && tile.z >= 18 ? [] : placed,
         "road",
         vectorView,
+        eink,
       );
     }
-    if (enabled.has("pois")) labels(context, vector.layers.poi, tile.z, placed, "poi", vectorView);
+    if (enabled.has("pois"))
+      labels(context, vector.layers.poi, tile.z, placed, "poi", vectorView, eink);
   }
   for (const layer of session.geojson_layers)
     if (layer.visible && tile.z >= layer.min_zoom && tile.z <= layer.max_zoom)
