@@ -11,7 +11,8 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,8 @@ MAX_PREVIEW_ZOOM = cli.TOPO_MAX_DETAIL_ZOOM
 # Extra margin (px) rendered beyond the visible viewport on every side, so a drag
 # reveals real map content instead of blank canvas until it exceeds this buffer.
 PREVIEW_PAD_PX = 256
+PREVIEW_CACHE_TILES = 192
+NAVIGATION_PREVIEW_DELAY_MS = 20
 NORMAL_PREVIEW_MAX_ZOOM = cli.OPENFREEMAP_MAX_DETAIL_ZOOM
 ELEMENT_LABELS = {
     "land": "Land",
@@ -331,7 +334,13 @@ class DesktopApp(tk.Tk):
         self.messages: queue.Queue[str] = queue.Queue()
         self.export_thread: threading.Thread | None = None
         self.preview_thread: threading.Thread | None = None
-        self.preview_pending = False
+        self.preview_cancel = threading.Event()
+        self.preview_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="preview-tile")
+        self.preview_results: queue.SimpleQueue = queue.SimpleQueue()
+        self.preview_prefetch_cancel = threading.Event()
+        self.preview_prefetch_after_id: str | None = None
+        self._drag_image_origin = (-PREVIEW_PAD_PX, -PREVIEW_PAD_PX)
+        self._drag_overlay_offset = (0, 0)
         self.last_output: Path | None = None
         self.preview_image: tk.PhotoImage | None = None
         self.map_center_lat = 39.5
@@ -359,7 +368,9 @@ class DesktopApp(tk.Tk):
         self.preview_rendered_width: int = 0
         self.preview_rendered_height: int = 0
         self.live_update_after_id: str | None = None
-        self.preview_tile_cache: dict[tuple, Any] = {}
+        self.preview_tile_cache: OrderedDict[tuple, Any] = OrderedDict()
+        self.preview_processed_cache: OrderedDict[tuple, Any] = OrderedDict()
+        self.preview_cache_lock = threading.Lock()
         self.export_total = 0
         self.collapsible_sections: dict[str, dict[str, Any]] = {}
         self.threshold_widgets: list[tk.Widget] = []
@@ -392,6 +403,13 @@ class DesktopApp(tk.Tk):
         self.update_inkhud_flash_bars()
         self.after(700, self.refresh_preview)
         self.poll_messages()
+        self.poll_preview_results()
+
+    def destroy(self) -> None:
+        self.preview_cancel.set()
+        self.preview_prefetch_cancel.set()
+        self.preview_executor.shutdown(wait=False, cancel_futures=True)
+        super().destroy()
 
     def make_vars(self) -> dict[str, tk.Variable]:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1710,6 +1728,7 @@ class DesktopApp(tk.Tk):
         if new_zoom == old_zoom:
             return
         self._pause_inkhud_sample_for_interaction()
+        self.cancel_preview_prefetch()
 
         if anchor is not None:
             width = self.preview_rendered_width or max(self.map_canvas.winfo_width(), 320)
@@ -1737,13 +1756,25 @@ class DesktopApp(tk.Tk):
         if self.preview_image is None:
             self.draw_preview_placeholder(f"Rendering export preview z{self.map_zoom}...")
         else:
-            self.map_canvas.delete("zoom-badge", "center-marker")
             self.draw_zoom_badge()
             self.draw_center_marker()
-        self.schedule_preview(delay_ms=250)
+        self.schedule_preview(delay_ms=NAVIGATION_PREVIEW_DELAY_MS)
+        job = self.build_job()
+        image = self.cached_preview_image(job)
+        if image is not None:
+            self.show_preview_image(image, self.preview_render_id, job)
 
     def start_map_drag(self, event) -> None:
         self._pause_inkhud_sample_for_interaction()
+        self.cancel_preview_prefetch()
+        self.preview_render_id += 1
+        self.preview_cancel.set()
+        if self.preview_after_id is not None:
+            self.after_cancel(self.preview_after_id)
+            self.preview_after_id = None
+        origin = self.map_canvas.coords("map-image")
+        self._drag_image_origin = tuple(origin) if origin else (-PREVIEW_PAD_PX, -PREVIEW_PAD_PX)
+        self._drag_overlay_offset = (0, 0)
         self.map_drag_start = (event.x, event.y)
         self.map_drag_center = (self.map_center_lon, self.map_center_lat)
         # Check if click is near selected marker → start marker drag
@@ -1781,6 +1812,7 @@ class DesktopApp(tk.Tk):
             self.map_drag_center = None
             self.refresh_marker_list()
             self.draw_markers_overlay()
+            self.schedule_preview(delay_ms=NAVIGATION_PREVIEW_DELAY_MS)
             return
         if self.map_drag_start is not None:
             dx = event.x - self.map_drag_start[0]
@@ -1790,15 +1822,17 @@ class DesktopApp(tk.Tk):
             self.map_drag_center = None
             if moved < 5 and self.marker_placing:
                 self.add_marker_at_canvas(event.x, event.y)
+                self.schedule_preview(delay_ms=NAVIGATION_PREVIEW_DELAY_MS)
                 return
             if moved < 5 and self.vars["mode"].get() == "inkhud2":
                 self.toggle_inkhud2_tile(event.x, event.y)
+                self.schedule_preview(delay_ms=NAVIGATION_PREVIEW_DELAY_MS)
                 return
         else:
             self.map_drag_start = None
             self.map_drag_center = None
         self.sync_view_area()
-        self.schedule_preview(delay_ms=250)
+        self.schedule_preview(delay_ms=NAVIGATION_PREVIEW_DELAY_MS)
 
     def _canvas_pixel_to_lon_lat(self, x: int, y: int):
         canvas_w = max(self.preview_rendered_width, 1)
@@ -1826,6 +1860,8 @@ class DesktopApp(tk.Tk):
     def schedule_preview(self, delay_ms: int = 350) -> None:
         self.sync_view_area(update_estimate=False)
         self.preview_render_id += 1
+        self.preview_cancel.set()
+        self.cancel_preview_prefetch()
         if self.preview_after_id is not None:
             try:
                 self.after_cancel(self.preview_after_id)
@@ -1860,6 +1896,9 @@ class DesktopApp(tk.Tk):
             "attribution": cli.DEFAULT_ATTRIBUTION,
             "canvas_width": max(self.map_canvas.winfo_width(), 320),
             "canvas_height": max(self.map_canvas.winfo_height(), 260),
+            "preview_zoom": self.map_zoom,
+            "preview_lon": self.map_center_lon,
+            "preview_lat": self.map_center_lat,
         }
 
     # Flash budgets: (available_for_tiles_bytes, label)
@@ -2075,6 +2114,11 @@ class DesktopApp(tk.Tk):
     def _run_inkhud_sample(self, key: tuple, job: dict) -> None:
         import threading
         self._inkhud_sample_after_id = None
+        if key != self._inkhud_sample_job_key:
+            return
+        if self.map_drag_start is not None or (self.preview_thread and self.preview_thread.is_alive()):
+            self._inkhud_sample_after_id = self.after(300, lambda: self._run_inkhud_sample(key, job))
+            return
         cancel = threading.Event()
         self._inkhud_sample_cancel = cancel
 
@@ -2177,6 +2221,8 @@ class DesktopApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_inkhud_sample(self, key: tuple, total_bytes: int) -> None:
+        if key != self._inkhud_sample_job_key:
+            return
         self._inkhud_bytes_per_tile = total_bytes
         self.update_inkhud_flash_bars()
 
@@ -2200,11 +2246,10 @@ class DesktopApp(tk.Tk):
             self.draw_flash_bars(tile_count * 256 * 256 // 8)
 
     def refresh_preview(self) -> None:
-        if self.preview_thread and self.preview_thread.is_alive():
-            self.preview_pending = True
-            return
+        if self.preview_after_id is not None:
+            self.after_cancel(self.preview_after_id)
         self.preview_after_id = None
-        self.preview_pending = False
+        self.preview_cancel.set()
         try:
             job = self.build_job()
         except Exception as exc:  # noqa: BLE001 - show validation errors in GUI.
@@ -2214,74 +2259,204 @@ class DesktopApp(tk.Tk):
         self.preview_button.configure(state="disabled")
         self.preview_render_id += 1
         render_id = self.preview_render_id
-        self.preview_thread = threading.Thread(target=self.load_preview, args=(job, render_id), daemon=True)
+        self.preview_cancel = threading.Event()
+        self.preview_thread = threading.Thread(target=self.load_preview, args=(job, render_id, self.preview_cancel), daemon=True)
         self.preview_thread.start()
 
-    def load_preview(self, job: dict[str, Any], render_id: int) -> None:
+    def load_preview(self, job: dict[str, Any], render_id: int, cancel: threading.Event) -> None:
         try:
-            image = self.make_preview_image(job)
-            self.after(0, lambda: self.show_preview_image(image, render_id))
+            def progress(image):
+                self.preview_results.put(("image", render_id, image, job))
+
+            image = self.make_preview_image(job, cancel, progress)
+            if image is not None and not cancel.is_set():
+                self.preview_results.put(("image", render_id, image, job))
         except Exception:  # noqa: BLE001 - report worker errors in GUI.
-            self.after(0, self.preview_failed)
+            if not cancel.is_set():
+                self.preview_results.put(("error", render_id, None, job))
         finally:
-            self.after(0, self.finish_preview_thread)
+            self.preview_results.put(("done", render_id, None, job))
 
-    def finish_preview_thread(self) -> None:
-        self.preview_button.configure(state="normal")
-        if self.preview_pending:
-            self.preview_pending = False
-            self.schedule_preview(delay_ms=200)
+    def poll_preview_results(self) -> None:
+        # Workers never touch Tk. Discard stale results and coalesce partial frames.
+        latest = None
+        while not self.preview_results.empty():
+            result = self.preview_results.get_nowait()
+            kind, render_id, image, job = result
+            if render_id != self.preview_render_id:
+                continue
+            if kind == "image":
+                latest = result
+            elif kind == "error":
+                self.preview_failed()
+            elif kind == "done":
+                self.preview_button.configure(state="normal")
+                self.schedule_preview_prefetch(job, render_id)
+        if latest is not None:
+            _, render_id, image, job = latest
+            self.show_preview_image(image, render_id, job)
+        self.after(16, self.poll_preview_results)
 
-    def make_preview_image(self, job: dict[str, Any]):
-        from PIL import Image, ImageDraw
+    def make_preview_image(self, job: dict[str, Any], cancel: threading.Event | None = None, progress=None):
+        from PIL import Image
 
-        zoom = self.map_zoom
-        tile_size = 256
-        width = job.get("canvas_width") or max(self.map_canvas.winfo_width(), 320)
-        height = job.get("canvas_height") or max(self.map_canvas.winfo_height(), 260)
-        pad = PREVIEW_PAD_PX
+        cancel = cancel or threading.Event()
+        width = job["canvas_width"]
+        height = job["canvas_height"]
+        pad = job.get("preview_pad", PREVIEW_PAD_PX)
         padded_width = width + 2 * pad
         padded_height = height + 2 * pad
-        center_world_x, center_world_y = self.lon_lat_to_world_pixel(self.map_center_lon, self.map_center_lat, zoom)
-        left_world = center_world_x - width / 2 - pad
-        top_world = center_world_y - height / 2 - pad
-        first_x = math.floor(left_world / tile_size)
-        first_y = math.floor(top_world / tile_size)
-        last_x = math.floor((left_world + padded_width) / tile_size)
-        last_y = math.floor((top_world + padded_height) / tile_size)
-        n = 2**zoom
         canvas = Image.new("RGB", (padded_width, padded_height), "#dfe5df")
-
-        tile_jobs = []
-        for x in range(first_x, last_x + 1):
-            for y in range(first_y, last_y + 1):
-                if y < 0 or y >= n:
-                    continue
-                tile_id = cli.Tile(z=zoom, x=x % n, y=y)
-                paste_x = round(x * tile_size - left_world)
-                paste_y = round(y * tile_size - top_world)
-                tile_jobs.append((tile_id, paste_x, paste_y))
-
-        source = job.get("source", "openfreemap-vector")
+        tile_jobs = self.preview_tiles(job)
+        missing = []
+        visible_missing = set()
+        for tile_id, paste_x, paste_y in tile_jobs:
+            image = self._preview_cache_get(self.preview_processed_cache, self.preview_tile_key(tile_id, job))
+            if image is None:
+                missing.append((tile_id, paste_x, paste_y))
+                if self.preview_tile_visible(paste_x, paste_y, job):
+                    visible_missing.add((paste_x, paste_y))
+            else:
+                canvas.paste(image, (paste_x, paste_y))
 
         def render_tile(tile_job):
+            if cancel.is_set():
+                return None
             tile_id, paste_x, paste_y = tile_job
-            if source == "openfreemap-vector":
+            if job.get("source", "openfreemap-vector") == "openfreemap-vector":
                 image = self.render_preview_vector_tile(tile_id, job)
             else:
                 image = self.render_preview_raster_tile(tile_id, job)
-            image = self.convert_preview_tile(image, job)
-            return paste_x, paste_y, image.convert("RGB")
+            if cancel.is_set():
+                return None
+            image = self.convert_preview_tile(image, job).convert("RGB")
+            self._preview_cache_put(self.preview_processed_cache, self.preview_tile_key(tile_id, job), image)
+            return paste_x, paste_y, image
 
-        max_workers = 6
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(render_tile, tile_job) for tile_job in tile_jobs]
-            for future in as_completed(futures):
-                paste_x, paste_y, tile_image = future.result()
-                canvas.paste(tile_image, (paste_x, paste_y))
+        # Bound in-flight work so cancelled views and speculative prefetch cannot
+        # fill the executor queue ahead of the next navigation request.
+        pending = set()
+        remaining = iter(missing)
+        published = False
+        try:
+            while True:
+                if cancel.is_set():
+                    return None
+                if missing and not visible_missing and not published and progress is not None:
+                    ready = canvas.copy()
+                    self.draw_preview_attribution(ready, pad, width, height)
+                    progress(ready)
+                    published = True
+                while len(pending) < job.get("preview_workers", 8):
+                    tile_job = next(remaining, None)
+                    if tile_job is None:
+                        break
+                    pending.add(self.preview_executor.submit(render_tile, tile_job))
+                if not pending:
+                    break
+                done, pending = wait(pending, timeout=0.025, return_when=FIRST_COMPLETED)
+                for future in done:
+                    result = future.result()
+                    if result is not None:
+                        paste_x, paste_y, tile_image = result
+                        canvas.paste(tile_image, (paste_x, paste_y))
+                        visible_missing.discard((paste_x, paste_y))
+        finally:
+            for future in pending:
+                future.cancel()
 
         self.draw_preview_attribution(canvas, pad, width, height)
         return canvas
+
+    @staticmethod
+    def preview_tile_visible(x: int, y: int, job: dict) -> bool:
+        pad = job.get("preview_pad", PREVIEW_PAD_PX)
+        return x < pad + job["canvas_width"] and x + 256 > pad and y < pad + job["canvas_height"] and y + 256 > pad
+
+    @staticmethod
+    def preview_tiles(job: dict) -> list:
+        zoom = job["preview_zoom"]
+        pad = job.get("preview_pad", PREVIEW_PAD_PX)
+        width = job["canvas_width"] + 2 * pad
+        height = job["canvas_height"] + 2 * pad
+        cx, cy = DesktopApp.lon_lat_to_world_pixel(job["preview_lon"], job["preview_lat"], zoom)
+        left, top = cx - width / 2, cy - height / 2
+        n = 2 ** zoom
+        tiles = []
+        for x in range(math.floor(left / 256), math.ceil((left + width) / 256)):
+            for y in range(max(0, math.floor(top / 256)), min(n, math.ceil((top + height) / 256))):
+                tiles.append((cli.Tile(z=zoom, x=x % n, y=y), round(x * 256 - left), round(y * 256 - top)))
+        tiles.sort(key=lambda item: (not DesktopApp.preview_tile_visible(item[1], item[2], job),
+                                    (item[1] + 128 - width / 2) ** 2 + (item[2] + 128 - height / 2) ** 2))
+        return tiles
+
+    def cached_preview_image(self, job: dict):
+        from PIL import Image
+
+        pad = job.get("preview_pad", PREVIEW_PAD_PX)
+        canvas = Image.new("RGB", (job["canvas_width"] + 2 * pad, job["canvas_height"] + 2 * pad), "#dfe5df")
+        for tile, x, y in self.preview_tiles(job):
+            image = self._preview_cache_get(self.preview_processed_cache, self.preview_tile_key(tile, job))
+            if image is None:
+                if self.preview_tile_visible(x, y, job):
+                    return None
+            else:
+                canvas.paste(image, (x, y))
+        self.draw_preview_attribution(canvas, pad, job["canvas_width"], job["canvas_height"])
+        return canvas
+
+    def cancel_preview_prefetch(self) -> None:
+        self.preview_prefetch_cancel.set()
+        if self.preview_prefetch_after_id is not None:
+            self.after_cancel(self.preview_prefetch_after_id)
+            self.preview_prefetch_after_id = None
+
+    def schedule_preview_prefetch(self, job: dict, render_id: int) -> None:
+        self.cancel_preview_prefetch()
+        self.preview_prefetch_cancel = threading.Event()
+        cancel = self.preview_prefetch_cancel
+        max_zoom = self.max_preview_zoom_for_style(job["style"])
+
+        def start():
+            self.preview_prefetch_after_id = None
+            if render_id != self.preview_render_id or cancel.is_set():
+                return
+
+            def worker():
+                for delta in (1, -1, 2, -2):
+                    zoom = job["preview_zoom"] + delta
+                    if cancel.is_set():
+                        return
+                    if MIN_PREVIEW_ZOOM <= zoom <= max_zoom:
+                        nearby = dict(job, preview_zoom=zoom, preview_pad=0, preview_workers=4)
+                        try:
+                            self.make_preview_image(nearby, cancel)
+                        except Exception:
+                            return  # Speculative work must never affect the visible map.
+
+            threading.Thread(target=worker, daemon=True, name="preview-prefetch").start()
+
+        self.preview_prefetch_after_id = self.after(250, start)
+
+    @staticmethod
+    def preview_tile_key(tile: cli.Tile, job: dict) -> tuple:
+        return (job.get("source"), job.get("urlTemplate"), tile.z, tile.x, tile.y,
+                job.get("style"), tuple(sorted(job["elements"]["include"])),
+                job["mode"], job["brightness"], job["contrast"], job["threshold"], job.get("colors", 256))
+
+    def _preview_cache_get(self, cache: OrderedDict, key: tuple):
+        with self.preview_cache_lock:
+            image = cache.get(key)
+            if image is not None:
+                cache.move_to_end(key)
+            return image
+
+    def _preview_cache_put(self, cache: OrderedDict, key: tuple, image) -> None:
+        with self.preview_cache_lock:
+            cache[key] = image
+            cache.move_to_end(key)
+            while len(cache) > PREVIEW_CACHE_TILES:
+                cache.popitem(last=False)
 
     def draw_preview_attribution(self, canvas, pad: int = 0, viewport_width: int | None = None,
                                   viewport_height: int | None = None) -> None:
@@ -2302,7 +2477,8 @@ class DesktopApp(tk.Tk):
         draw.rectangle([x, y, x + width, y + height], fill="#ffffff", outline="#b8c4bc")
         draw.text((x + 5, y + 4), text, fill="#17211b", font=font)
 
-    def lon_lat_to_world_pixel(self, lon: float, lat: float, z: int) -> tuple[float, float]:
+    @staticmethod
+    def lon_lat_to_world_pixel(lon: float, lat: float, z: int) -> tuple[float, float]:
         lat = max(min(lat, cli.MAX_MERCATOR_LAT), -cli.MAX_MERCATOR_LAT)
         scale = 256 * (2**z)
         x = (lon + 180.0) / 360.0 * scale
@@ -2310,7 +2486,8 @@ class DesktopApp(tk.Tk):
         y = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * scale
         return x, y
 
-    def world_pixel_to_lon_lat(self, x: float, y: float, z: int) -> tuple[float, float]:
+    @staticmethod
+    def world_pixel_to_lon_lat(x: float, y: float, z: int) -> tuple[float, float]:
         scale = 256 * (2**z)
         lon = (x / scale) * 360.0 - 180.0
         mercator = math.pi * (1 - 2 * y / scale)
@@ -2962,34 +3139,25 @@ class DesktopApp(tk.Tk):
         if self.preview_image is None:
             self.draw_preview_placeholder("Release to render map...")
             return
-        pad = PREVIEW_PAD_PX
-        self.map_canvas.coords("map-image", dx - pad, dy - pad)
-        # Cheap (a handful of canvas items) — keep these live on every drag event.
-        self.draw_zoom_badge()
-        self.draw_center_marker()
-        # These compute their position from the live map_center_lon/lat (already
-        # updated by drag_map before this is called), so redrawing them keeps them
-        # in sync with the shifted image instead of leaving them deleted — and
-        # visibly empty — until the full re-render lands on release. But measured
-        # up to ~500ms per call at wide InkHUD zoom ranges (many canvas items,
-        # markers regenerating PhotoImages) — running that on every single mouse-move
-        # event is what made dragging feel jittery, so throttle to ~20fps. The
-        # post-release full re-render always redraws these fresh regardless, so
-        # throttling here only affects live feedback mid-drag, never correctness.
+        origin_x, origin_y = self._drag_image_origin
+        self.map_canvas.coords("map-image", dx + origin_x, dy + origin_y)
+        # Move existing geographic overlays rather than recreating PhotoImages
+        # and reprojecting every GeoJSON vertex on each pointer event.
+        previous_dx, previous_dy = self._drag_overlay_offset
+        for tag in ("tile-grid", "tile-selection", "geojson-overlay", "marker-overlay"):
+            self.map_canvas.move(tag, dx - previous_dx, dy - previous_dy)
+        self._drag_overlay_offset = (dx, dy)
+        # Coverage follows the export center, so recompute its small set of boxes.
         now = time.monotonic()
         if now - self._last_drag_overlay_redraw < 0.05:
             return
         self._last_drag_overlay_redraw = now
-        self.draw_tile_grid_overlay()
-        self.draw_tile_selection_overlay()
         self.draw_inkhud_coverage_overlay()
-        self.draw_geojson_overlay()
-        self.draw_markers_overlay()
 
     def render_preview_vector_tile(self, tile: cli.Tile, job: dict[str, Any]):
         elements = tuple(job["elements"]["include"])
         cache_key = ("openfreemap-vector", tile.z, tile.x, tile.y, job.get("style", "osm-eink"), elements)
-        cached = self.preview_tile_cache.get(cache_key)
+        cached = self._preview_cache_get(self.preview_tile_cache, cache_key)
         if cached is not None:
             return cached.copy()
 
@@ -3001,7 +3169,7 @@ class DesktopApp(tk.Tk):
             elements=list(elements),
             style=str(job.get("style", "osm-eink")),
         ).convert("RGBA")
-        self.preview_tile_cache[cache_key] = rendered.copy()
+        self._preview_cache_put(self.preview_tile_cache, cache_key, rendered.copy())
         return rendered
 
     def render_preview_raster_tile(self, tile: cli.Tile, job: dict[str, Any]):
@@ -3010,19 +3178,16 @@ class DesktopApp(tk.Tk):
 
         source = job.get("source", "usgs-topo")
         url_template = job.get("urlTemplate") or SOURCES.get(source, {}).get("url_template", "")
-        cache_key = (source, tile.z, tile.x, tile.y)
-        cached = self.preview_tile_cache.get(cache_key)
+        cache_key = (source, url_template, tile.z, tile.x, tile.y)
+        cached = self._preview_cache_get(self.preview_tile_cache, cache_key)
         if cached is not None:
             return cached.copy()
 
         url = url_template.format(z=tile.z, x=tile.x, y=tile.y)
-        try:
-            data = cli.fetch_bytes(url, cli.DEFAULT_USER_AGENT, timeout=12, retries=2)
-            image = Image.open(BytesIO(data)).convert("RGBA")
-        except Exception:
-            image = Image.new("RGBA", (256, 256), (255, 255, 255, 255))
+        data = cli.fetch_bytes(url, cli.DEFAULT_USER_AGENT, timeout=12, retries=2)
+        image = Image.open(BytesIO(data)).convert("RGBA")
 
-        self.preview_tile_cache[cache_key] = image.copy()
+        self._preview_cache_put(self.preview_tile_cache, cache_key, image.copy())
         return image
 
     def convert_preview_tile(self, image, job: dict[str, Any]):
@@ -3050,17 +3215,28 @@ class DesktopApp(tk.Tk):
             return image.quantize(colors=colors)
         return image
 
-    def show_preview_image(self, image, render_id: int) -> None:
+    def _present_preview(self, image) -> None:
         from PIL import ImageTk
 
-        if render_id != self.preview_render_id:
-            return
         pad = PREVIEW_PAD_PX
         self.preview_image = ImageTk.PhotoImage(image)
         self.preview_rendered_width = image.width - 2 * pad
         self.preview_rendered_height = image.height - 2 * pad
-        self.map_canvas.delete("all")
-        self.map_canvas.create_image(-pad, -pad, image=self.preview_image, anchor="nw", tags=("map-image",))
+        self.map_canvas.delete("loading")
+        self.map_canvas.delete("preview-error")
+        if self.map_canvas.find_withtag("map-image"):
+            self.map_canvas.itemconfigure("map-image", image=self.preview_image)
+            self.map_canvas.coords("map-image", -pad, -pad)
+        else:
+            self.map_canvas.delete("all")
+            self._inkhud_coverage_items = []
+            self.map_canvas.create_image(-pad, -pad, image=self.preview_image, anchor="nw", tags=("map-image",))
+        self.map_canvas.tag_lower("map-image")
+
+    def show_preview_image(self, image, render_id: int, job: dict) -> None:
+        if render_id != self.preview_render_id:
+            return
+        self._present_preview(image)
         self.draw_zoom_badge()
         self.draw_center_marker()
         self.draw_tile_grid_overlay()
@@ -3070,6 +3246,12 @@ class DesktopApp(tk.Tk):
         self.draw_markers_overlay()
 
     def preview_failed(self) -> None:
+        if self.preview_image is not None:
+            self.map_canvas.delete("preview-error")
+            self.map_canvas.create_text(max(self.map_canvas.winfo_width(), 320) / 2, 24,
+                                        text="Map update failed. Click Refresh to retry.",
+                                        fill="#b91c1c", font=("Segoe UI", 11, "bold"), tags=("preview-error",))
+            return
         self.draw_preview_placeholder("Preview unavailable.\n\nCheck your internet connection, then click Refresh.")
         self.preview_image = None
 
