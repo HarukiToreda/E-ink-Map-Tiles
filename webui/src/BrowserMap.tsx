@@ -125,6 +125,7 @@ export function BrowserMap({
   const sessionRef = useRef(project.session);
   const overlayKey = selectionOverlayKey(project.session.area_selections);
   const dragRef = useRef<{
+    pointerId: number;
     start: Point;
     moved: boolean;
     markerId: string | null;
@@ -316,9 +317,7 @@ export function BrowserMap({
     });
   }, [fitRequest, onView]);
 
-  const eventPoint = (
-    event: React.PointerEvent<HTMLDivElement> | React.WheelEvent<HTMLDivElement>,
-  ): Point => {
+  const eventPoint = (event: React.PointerEvent<HTMLDivElement>): Point => {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
@@ -351,42 +350,14 @@ export function BrowserMap({
       ref={containerRef}
       className="map browser-map-wrap native-map"
       role="application"
-      aria-label="Interactive map. Drag to pan and use the mouse wheel to zoom."
+      aria-label="Interactive map. Click and drag to pan."
       tabIndex={0}
-      onWheel={(event) => {
-        event.preventDefault();
-        const container = event.currentTarget;
-        const point = eventPoint(event);
-        const oldFrame = viewport(
-          project.session.view,
-          container.clientWidth,
-          container.clientHeight,
-        );
-        const zoom = Math.max(
-          0,
-          Math.min(MAX_DISPLAY_ZOOM, project.session.view.zoom + (event.deltaY < 0 ? 1 : -1)),
-        );
-        if (zoom === project.session.view.zoom) return;
-        const factor = 2 ** (zoom - project.session.view.zoom);
-        const anchor = {
-          x: (oldFrame.left + point.x) * factor,
-          y: (oldFrame.top + point.y) * factor,
-        };
-        const center = worldToLonLat(
-          anchor.x - point.x + container.clientWidth / 2,
-          anchor.y - point.y + container.clientHeight / 2,
-          zoom,
-        );
-        onView({
-          center_lat: center.lat,
-          center_lon: center.lon,
-          zoom,
-        });
-      }}
       onPointerDown={(event) => {
+        if (event.button !== 0 || !event.isPrimary || dragRef.current) return;
         const point = eventPoint(event);
         const markerId = nearestMarker(point, event.currentTarget);
         dragRef.current = {
+          pointerId: event.pointerId,
           start: point,
           moved: false,
           markerId: markerId === selectedMarkerId ? markerId : null,
@@ -395,7 +366,7 @@ export function BrowserMap({
       }}
       onPointerMove={(event) => {
         const drag = dragRef.current;
-        if (!drag) return;
+        if (drag?.pointerId !== event.pointerId) return;
         const point = eventPoint(event);
         const deltaX = point.x - drag.start.x;
         const deltaY = point.y - drag.start.y;
@@ -406,8 +377,8 @@ export function BrowserMap({
       }}
       onPointerUp={(event) => {
         const drag = dragRef.current;
+        if (drag?.pointerId !== event.pointerId) return;
         dragRef.current = null;
-        if (!drag) return;
         const point = eventPoint(event);
         const deltaX = point.x - drag.start.x;
         const deltaY = point.y - drag.start.y;
@@ -450,7 +421,8 @@ export function BrowserMap({
           onPlace(location.lat, location.lon);
         }
       }}
-      onPointerCancel={() => {
+      onLostPointerCapture={(event) => {
+        if (dragRef.current?.pointerId !== event.pointerId) return;
         dragRef.current = null;
         if (canvasRef.current) canvasRef.current.style.transform = "";
       }}

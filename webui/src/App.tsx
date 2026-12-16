@@ -54,6 +54,13 @@ export default function App() {
   const exportController = useRef<AbortController | null>(null);
   const dismissSearchResults = useCallback(() => setSearchResults([]), []);
 
+  const stepZoom = (delta: number) => {
+    const view = projectRef.current?.session.view;
+    if (!view) return;
+    const zoom = Math.max(0, Math.min(MAX_DISPLAY_ZOOM, view.zoom + delta));
+    if (zoom !== view.zoom) updateView({ ...view, zoom });
+  };
+
   const fitBounds = useCallback((bounds: AreaSelection["bbox"]) => {
     fitRequestId.current += 1;
     setFitRequest({ bounds, requestId: fitRequestId.current });
@@ -364,6 +371,26 @@ export default function App() {
             </div>
           )}
           {project?.session.map_revealed && <div className="target" aria-hidden="true" />}
+          {project?.session.map_revealed && (
+            <div className="map-zoom-controls" role="group" aria-label="Map zoom">
+              <button
+                type="button"
+                aria-label="Zoom in"
+                disabled={project.session.view.zoom >= MAX_DISPLAY_ZOOM}
+                onClick={() => stepZoom(1)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                aria-label="Zoom out"
+                disabled={project.session.view.zoom <= 0}
+                onClick={() => stepZoom(-1)}
+              >
+                −
+              </button>
+            </div>
+          )}
         </div>
       </section>
     </main>
