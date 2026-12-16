@@ -4,7 +4,7 @@
 
 ### Desktop application
 
-- The desktop app now starts in InkHUD mode.
+- Desktop defaults to InkHUD, hides Export Tiles in InkHUD modes, and moves About to a small top-right text link.
 - Faster pan and zoom with full-quality previews and prefetching two zoom levels in each direction.
 
 ---

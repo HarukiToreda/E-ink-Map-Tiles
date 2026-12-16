@@ -790,6 +790,8 @@ class DesktopApp(tk.Tk):
                 self.map_canvas.delete("tile-selection", "tile-grid")
         # Show Grid row and Coverage toggle only in inkhud/inkhud2 mode
         is_inkhud = mode in ("inkhud", "inkhud2")
+        if hasattr(self, "export_button"):
+            self.export_button.grid_remove() if is_inkhud else self.export_button.grid()
         for widget in [getattr(self, w, None) for w in ("grid_label", "grid_combo")]:
             if widget:
                 widget.grid() if is_inkhud else widget.grid_remove()
@@ -1594,6 +1596,17 @@ class DesktopApp(tk.Tk):
 
     def build_actions(self, parent: ttk.Frame) -> ttk.Frame:
         frame = self.section_frame(parent, "Export", "tile count, flash estimate, and output")
+        header = frame.winfo_children()[0]
+        self.about_link = tk.Label(header, text="About", background=self.C_PANEL,
+                                   foreground=self.C_MUTED, font=("Segoe UI", 9),
+                                   cursor="hand2", takefocus=True, borderwidth=0,
+                                   highlightthickness=1, highlightbackground=self.C_PANEL,
+                                   highlightcolor=self.C_ACCENT)
+        self.about_link.grid(row=0, column=3, sticky="e", padx=(8, 10), pady=(6, 4))
+        for event in ("<Button-1>", "<Return>", "<space>"):
+            self.about_link.bind(event, lambda _event: self.show_about_licenses())
+        self.about_link.bind("<Enter>", lambda _event: self.about_link.configure(foreground=self.C_ACCENT))
+        self.about_link.bind("<Leave>", lambda _event: self.about_link.configure(foreground=self.C_MUTED))
         content = ttk.Frame(frame, style="Card.TFrame", padding=(10, 0, 10, 8))
         content.grid(row=1, column=0, sticky="ew")
         for column in range(4):
@@ -1604,8 +1617,7 @@ class DesktopApp(tk.Tk):
         self.flash_bars_canvas.grid_remove()
         self.flash_bars_canvas.bind("<Configure>", lambda _e: self.draw_flash_bars(None))
         self.export_button = self.flat_button(content, "Export Tiles", self.export_tiles, primary=True)
-        self.export_button.grid(row=2, column=0, columnspan=3, sticky="ew", padx=(0, 5))
-        self.flat_button(content, "About", self.show_about_licenses).grid(row=2, column=3, sticky="ew", padx=(5, 0))
+        self.export_button.grid(row=2, column=0, columnspan=4, sticky="ew")
         self.inkhud_button = self.flat_button(content, "⬡ Export for InkHUD", self.export_for_inkhud)
         self.inkhud_button.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.inkhud_sd_button = self.flat_button(content, "⬡ Export for InkHUD (SD Card)", self.export_for_inkhud_sd)
