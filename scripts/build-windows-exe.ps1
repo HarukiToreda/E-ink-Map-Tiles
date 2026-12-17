@@ -9,8 +9,10 @@ Push-Location $RepoRoot
 try {
   if ($Python) {
     python -m venv $BuildVenv
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create the build environment (exit $LASTEXITCODE)." }
   } elseif ($PyLauncher) {
     py -3 -m venv $BuildVenv
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create the build environment (exit $LASTEXITCODE)." }
   } else {
     throw "Python was not found on PATH."
   }
@@ -21,7 +23,9 @@ try {
   }
 
   & $VenvPython -m pip install --upgrade pip
+  if ($LASTEXITCODE -ne 0) { throw "Failed to upgrade pip (exit $LASTEXITCODE)." }
   & $VenvPython -m pip install -e . pyinstaller
+  if ($LASTEXITCODE -ne 0) { throw "Failed to install build dependencies (exit $LASTEXITCODE)." }
   $ExePath = Join-Path $RepoRoot "dist\EinkMapTiles.exe"
   $RunningExe = Get-Process EinkMapTiles -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ExePath }
   if ($RunningExe) {

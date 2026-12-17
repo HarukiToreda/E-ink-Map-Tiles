@@ -48,6 +48,7 @@ The browser architecture and development workflow are documented in the [develop
 - GeoJSON overlays — import points/lines/polygons from a `.geojson` file, with per-layer zoom ranges and labels, baked into exported tiles the same way as markers.
 - Session save/load — save and restore the full tool state (map position, settings, markers, GeoJSON layers, tile selection) to a JSON file.
 - Map element toggles: land, water, roads, highways, paths, buildings, boundaries, labels, POI, transit.
+- Desktop vector maps show sparse route numbers and river names from zoom 13, with river text following suitable bends and shared label collision checks. Water and Highways toggles also hide their labels.
 - Grayscale, mono, palette, and original output modes.
 - Regular map overzoom and a topo style with hillshade and contour lines.
 
@@ -194,6 +195,8 @@ The **Export** section contains:
 - Flash usage bars for four InkHUD targets — ESP32-S3 16 MB, 8 MB, and 4 MB, plus nRF52840 1 MB (shown in InkHUD/InkHUD2 mode). Bars show "Calculating…" while measuring the selected tiles and turn yellow above 60%, red above 85%.
 - **Export Tiles** — opens a folder picker, then downloads and renders the tile bundle to the chosen folder.
 - **About** — license and attribution summary.
+- **Road rendering** — simpler single strokes are standard on desktop street/topo maps and browser e-ink maps. Road hierarchy, pedestrian streets, dashed walking paths, transit symbols, labels, and selected map layers remain represented at full resolution.
+- **nRF Compact** — an optional switch above the InkHUD export buttons: **Fit more tiles by hiding small roads and paths in overview zooms. Close-up detail stays.** It adds overview detail reduction at zoom 13 and below; closer views (14–16) use the same detail as normal rendering. Supports OpenFreeMap street and topo maps while retaining terrain. The choice is saved with sessions and applied to preview, size calculation, and export. Map Elements controls POIs, transit, and walking paths; check the measured size against your device's budget.
 - **⬡ Export for InkHUD** — generates `MapTile.h` for firmware inclusion (shown in InkHUD/InkHUD2 mode only).
 - **⬡ Export for InkHUD (SD Card)** — generates `MapTile.bin`, the same tile data in a binary format for a device's SD card instead of a compiled-in header (shown in InkHUD/InkHUD2 mode only).
 - **Coverage Boxes** toggle — draws solid per-zoom bounding boxes on the map preview showing the exact InkHUD tile footprint (shown in InkHUD/InkHUD2 mode only, located in Export Settings next to the Custom button; on by default when switching to InkHUD mode).
@@ -291,7 +294,7 @@ Completely white and completely black tiles are stored as sentinels in `map_tile
 
 Regular InkHUD fixed-grid exports use a more compact block layout instead: one origin tile per zoom (`map_tile_block_zooms[]`, `map_tile_block_tx[]`, `map_tile_block_ty[]`) plus `map_tile_grid_cols` / `map_tile_grid_rows`. The firmware reconstructs each tile's `tx/ty` from its block position, which removes repeated per-tile coordinate metadata without changing any pixels. This compact layout assumes every zoom block has the same tile count, so when you assign different grid sizes per zoom (via **Custom**) the export automatically falls back to the sparse per-tile layout above (`map_tile_grid_cols` = 0), which stores an explicit `tx/ty` per tile. Both layouts are read by the same firmware.
 
-The firmware decompresses tiles on demand into a 2-entry LRU cache using an inline LZ4 decompressor (~25 lines of C, no external dependencies). Cache entries are 8192 bytes each (one decompressed tile), so RAM cost is 16 KB regardless of how many tiles are in flash.
+The firmware decompresses tiles on demand into an 8192-byte tile buffer using its existing LZ4 decoder. Map storage remains independent of that buffer size.
 
 ### Grid size and flash budget
 

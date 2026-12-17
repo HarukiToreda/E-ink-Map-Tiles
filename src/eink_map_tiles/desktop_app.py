@@ -96,26 +96,32 @@ class ToggleSwitch(tk.Canvas):
 
     def __init__(self, parent, variable: tk.BooleanVar, command=None, bg: str = "#1e293b"):
         super().__init__(parent, width=self.W, height=self.H,
-                         background=bg, highlightthickness=0, borderwidth=0, cursor="hand2")
+                         background=bg, highlightthickness=1, highlightbackground=bg,
+                         highlightcolor="#14b8a6", borderwidth=0, cursor="hand2", takefocus=True)
         self._var = variable
         self._cmd = command
         self._bg = bg
         self._photo = None
         self._var.trace_add("write", lambda *_: self.redraw())
         self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<space>", self._toggle)
+        self.bind("<Return>", self._toggle)
         self.redraw()
 
     def _toggle(self, _e=None):
+        if str(self.cget("state")) == "disabled":
+            return "break"
         self._var.set(not self._var.get())
         if self._cmd:
             self._cmd()
+        return "break"
 
     def redraw(self):
         from PIL import Image as _Image, ImageDraw, ImageTk
         s = self.S
         W, H = self.W * s, self.H * s
         on = bool(self._var.get())
-        track = "#14b8a6" if on else "#334155"
+        track = "#475569" if str(self.cget("state")) == "disabled" else ("#14b8a6" if on else "#334155")
         img = _Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         r = H // 2
@@ -320,7 +326,7 @@ class RoundedButton(tk.Canvas):
 
 class DesktopApp(tk.Tk):
     INKHUD_LZ4_MODE = "high_compression"
-    INKHUD_LZ4_LEVEL = 9
+    INKHUD_LZ4_LEVEL = 12
     INKHUD_TILE_LAYOUT_SPARSE = 0
     INKHUD_TILE_LAYOUT_GRID = 1
     INKHUD_TILE_KIND_LZ4 = 0
@@ -440,6 +446,7 @@ class DesktopApp(tk.Tk):
             "max_zoom": tk.StringVar(value="8"),
             "style": tk.StringVar(value=cli.DEFAULT_STYLE),
             "mode": tk.StringVar(value="inkhud"),
+            "compact_nrf": tk.BooleanVar(value=False),
             "brightness": tk.DoubleVar(value=cli.DEFAULT_BRIGHTNESS),
             "contrast": tk.DoubleVar(value=cli.DEFAULT_CONTRAST),
             "threshold": tk.DoubleVar(value=cli.DEFAULT_THRESHOLD),
@@ -651,7 +658,7 @@ class DesktopApp(tk.Tk):
         self.build_markers_section(controls).grid(row=5, column=0, sticky="ew", pady=(0, 6))
 
     def bind_live_controls(self) -> None:
-        preview_keys = ("mode", "brightness", "contrast", "threshold", "source", "url", "style")
+        preview_keys = ("mode", "brightness", "contrast", "threshold", "source", "url", "style", "compact_nrf")
         for key in preview_keys:
             self.vars[key].trace_add("write", lambda *_args: self.queue_live_update(preview=True, estimate=True))
         self.vars["brightness"].trace_add("write", lambda *_args: self.on_brightness_changed())
@@ -661,6 +668,8 @@ class DesktopApp(tk.Tk):
         self.vars["mode"].trace_add("write", lambda *_args: self.update_inkhud_flash_bars())
         self.vars["mode"].trace_add("write", lambda *_args: self.draw_inkhud_coverage_overlay())
         self.vars["style"].trace_add("write", lambda *_args: self.apply_style_preset())
+        for key in ("source", "style"):
+            self.vars[key].trace_add("write", lambda *_args: self.update_compact_controls())
 
         export_keys = ("min_zoom", "max_zoom", "inkhud_grid")
         for key in export_keys:
@@ -746,10 +755,10 @@ class DesktopApp(tk.Tk):
         self.update_slider_labels()
 
     def should_apply_brightness_default(self) -> bool:
-        return not self.brightness_user_changed or math.isclose(float(self.vars["brightness"].get()), cli.DEFAULT_BRIGHTNESS, abs_tol=0.005)
+        return not self.brightness_user_changed
 
     def should_apply_contrast_default(self) -> bool:
-        return not self.contrast_user_changed or math.isclose(float(self.vars["contrast"].get()), cli.DEFAULT_CONTRAST, abs_tol=0.005)
+        return not self.contrast_user_changed
 
     def apply_inkhud_defaults_if_unchanged(self) -> None:
         apply_brightness = self.should_apply_brightness_default()
@@ -802,6 +811,7 @@ class DesktopApp(tk.Tk):
                 self.map_canvas.delete("tile-selection", "tile-grid")
         # Show Grid row and Coverage toggle only in inkhud/inkhud2 mode
         is_inkhud = mode in ("inkhud", "inkhud2")
+        self.update_compact_controls()
         if hasattr(self, "export_button"):
             self.export_button.grid_remove() if is_inkhud else self.export_button.grid()
         for widget in [getattr(self, w, None) for w in ("grid_label", "grid_combo")]:
@@ -840,6 +850,18 @@ class DesktopApp(tk.Tk):
             else:
                 self.flash_bars_canvas.grid_remove()
         self.update_slider_labels()
+
+    def update_compact_controls(self) -> None:
+        if not hasattr(self, "compact_nrf_frame"):
+            return
+        ink = self.vars["mode"].get() in ("inkhud", "inkhud2")
+        self.compact_nrf_frame.grid() if ink else self.compact_nrf_frame.grid_remove()
+        available = self.vars["source"].get() == "openfreemap-vector"
+        self.compact_nrf_toggle.configure(state="normal" if available else "disabled",
+                                          cursor="hand2" if available else "arrow")
+        self.compact_nrf_toggle.redraw()
+        self.compact_nrf_hint.configure(text="Fit more tiles by hiding small roads and paths in overview zooms. Close-up detail stays."
+                                       if available else "Unavailable for pre-rendered maps. Choose OpenFreeMap to reduce overview detail.")
 
     def update_inkhud2_info(self) -> None:
         if not hasattr(self, "inkhud2_zoom_frame"):
@@ -903,6 +925,7 @@ class DesktopApp(tk.Tk):
             values=[info["label"] for info in SOURCES.values()],
             state="readonly",
         )
+        self.source_combo = source_combo
         source_combo.set(SOURCES[self.vars["source"].get()]["label"])
         source_combo.grid(row=0, column=0, sticky="ew", pady=(0, 2))
 
@@ -1297,7 +1320,7 @@ class DesktopApp(tk.Tk):
         # Pass 2: labels on top of all geometry (only within the configured label zoom range).
         if self._geojson_label_zoom_in_range(z):
             for layer in self.geojson_layers:
-                if not layer["visible"] or not layer.get("show_labels", True):
+                if not layer["visible"] or not layer.get("show_labels", True) or not self._geojson_layer_zoom_in_range(layer, z):
                     continue
                 for prim in layer["primitives"]:
                     if not prim.get("label"):
@@ -1336,6 +1359,13 @@ class DesktopApp(tk.Tk):
             return (fx - tx) * 256, (fy - ty) * 256
 
         margin = 256
+        def intersects_tile(points) -> bool:
+            # A route can cross a tile even when all its vertices lie outside it.
+            return bool(points) and (max(x for x, _ in points) >= -margin
+                                     and min(x for x, _ in points) <= 256 + margin
+                                     and max(y for _, y in points) >= -margin
+                                     and min(y for _, y in points) <= 256 + margin)
+
         base_fs = 11
         scaled_fs = max(6, int(base_fs * 2 ** (z - 16)))
         # Pass 1: all geometry for every layer, so later layers can't paint over earlier labels.
@@ -1350,18 +1380,19 @@ class DesktopApp(tk.Tk):
                         draw.ellipse([x - r, y - r, x + r, y + r], fill=(0, 0, 0))
                 elif prim["kind"] == "line":
                     pts = [to_px(lon, lat) for lon, lat in prim["coords"]]
-                    if any(-margin <= x <= 256 + margin and -margin <= y <= 256 + margin for x, y in pts):
+                    if len(pts) >= 2 and intersects_tile(pts):
                         draw.line(pts, fill=(0, 0, 0), width=1)
                 elif prim["kind"] == "polygon":
                     for ring in prim["rings"]:
                         pts = [to_px(lon, lat) for lon, lat in ring]
-                        if any(-margin <= x <= 256 + margin and -margin <= y <= 256 + margin for x, y in pts):
+                        if len(pts) >= 2 and intersects_tile(pts):
                             draw.line(pts + [pts[0]], fill=(0, 0, 0), width=1)
 
         # Pass 2: labels on top of all geometry (only within the configured label zoom range).
         if self._geojson_label_zoom_in_range(z):
             for layer in self.geojson_layers:
-                if not layer["visible"] or not layer.get("show_labels", True):
+                if (not layer["visible"] or not layer.get("show_labels", True)
+                        or not self._geojson_layer_zoom_in_range(layer, z)):
                     continue
                 for prim in layer["primitives"]:
                     if not prim.get("label"):
@@ -1629,18 +1660,32 @@ class DesktopApp(tk.Tk):
         self.flash_bars_canvas.grid_remove()
         self.flash_bars_canvas.bind("<Configure>", lambda _e: self.draw_flash_bars(None))
         self.export_button = self.flat_button(content, "Export Tiles", self.export_tiles, primary=True)
-        self.export_button.grid(row=2, column=0, columnspan=4, sticky="ew")
+        self.export_button.grid(row=3, column=0, columnspan=4, sticky="ew")
+        self.compact_nrf_frame = tk.Frame(content, background=self.C_PANEL,
+                                         highlightbackground=self.C_ACCENT, highlightthickness=1)
+        self.compact_nrf_frame.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(5, 2))
+        self.compact_nrf_frame.columnconfigure(1, weight=1)
+        self.compact_nrf_toggle = ToggleSwitch(self.compact_nrf_frame, self.vars["compact_nrf"], bg=self.C_PANEL)
+        self.compact_nrf_toggle.grid(row=0, column=0, rowspan=2, padx=(9, 10), pady=8)
+        title = tk.Label(self.compact_nrf_frame, text="nRF Compact", font=("Segoe UI", 10, "bold"),
+                         foreground=self.C_ACCENT, background=self.C_PANEL, cursor="hand2", anchor="w")
+        title.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(6, 0))
+        title.bind("<Button-1>", self.compact_nrf_toggle._toggle)
+        self.compact_nrf_hint = tk.Label(self.compact_nrf_frame, background=self.C_PANEL,
+                                         foreground=self.C_TEXT, font=("Segoe UI", 9),
+                                         wraplength=310, justify="left", anchor="w")
+        self.compact_nrf_hint.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 7))
         self.inkhud_button = self.flat_button(content, "⬡ Export for InkHUD", self.export_for_inkhud)
-        self.inkhud_button.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.inkhud_button.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.inkhud_sd_button = self.flat_button(content, "⬡ Export for InkHUD (SD Card)", self.export_for_inkhud_sd)
-        self.inkhud_sd_button.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        self.inkhud_sd_button.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         self.progress_bar = ttk.Progressbar(content, variable=self.vars["progress_value"], maximum=1, mode="determinate")
-        self.progress_bar.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        self.progress_bar.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(8, 2))
         self.progress_bar.grid_remove()
         self.cancel_button = self.flat_button(content, "Cancel", self.cancel_export)
-        self.cancel_button.grid(row=5, column=3, sticky="ew", padx=(5, 0), pady=(8, 2))
+        self.cancel_button.grid(row=6, column=3, sticky="ew", padx=(5, 0), pady=(8, 2))
         self.cancel_button.grid_remove()
-        ttk.Label(content, textvariable=self.vars["progress_text"], style="Hint.TLabel").grid(row=6, column=0, columnspan=4, sticky="ew")
+        ttk.Label(content, textvariable=self.vars["progress_text"], style="Hint.TLabel").grid(row=7, column=0, columnspan=4, sticky="ew")
         self.log = tk.Text(
             content,
             height=3,
@@ -1650,10 +1695,10 @@ class DesktopApp(tk.Tk):
             relief="flat",
             borderwidth=0,
         )
-        self.log.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.log.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.log.grid_remove()
         session_row = ttk.Frame(content, style="Card.TFrame")
-        session_row.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        session_row.grid(row=9, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         session_row.columnconfigure(0, weight=1)
         session_row.columnconfigure(1, weight=1)
         self.flat_button(session_row, "Save Session", self.save_session).grid(row=0, column=0, sticky="ew", padx=(0, 3))
@@ -1908,6 +1953,9 @@ class DesktopApp(tk.Tk):
             "style": self.vars["style"].get().strip() or "osm-eink",
             "source": "xyz" if source != "openfreemap-vector" else source,
             "mode": self.vars["mode"].get(),
+            "compact_nrf": (bool(self.vars["compact_nrf"].get())
+                            and self.vars["mode"].get() in ("inkhud", "inkhud2")
+                            and source == "openfreemap-vector"),
             "brightness": float(self.vars["brightness"].get()),
             "contrast": float(self.vars["contrast"].get()),
             "threshold": int(float(self.vars["threshold"].get())),
@@ -2071,8 +2119,15 @@ class DesktopApp(tk.Tk):
         job = dict(job)
         if job["mode"] == "inkhud2":
             specs = []
-            tiles = tuple((z, x, y) for z in sorted(self.inkhud2_selected_tiles)
-                          for x, y in sorted(self.inkhud2_selected_tiles[z]))
+            selected = set()
+            for z, coordinates in self.inkhud2_selected_tiles.items():
+                if not 0 <= z <= cli.OVERZOOM_MAX_DETAIL_ZOOM:
+                    raise ValueError("Selected tile zoom is outside the supported map range.")
+                for x, y in coordinates:
+                    if not 0 <= y < 2 ** z:
+                        raise ValueError("Selected tile is outside the map's latitude range.")
+                    selected.add((z, x % (2 ** z), y))
+            tiles = tuple(sorted(selected))
         else:
             specs = []
             for z in job["zooms"]:
@@ -2083,10 +2138,11 @@ class DesktopApp(tk.Tk):
                 # Retain the unwrapped east edge when a grid crosses the dateline.
                 east = (x + g) / n * 360 - 180 - 1e-6
                 _, south = self.world_pixel_to_lon_lat(x * 256, (y + g) * 256, z)
-                specs.append({"zoom": z, "tx": x, "ty": y, "grid": g,
+                specs.append({"zoom": z, "tx": x % n, "ty": y, "grid": g,
+                              "wrap": x < 0 or x + g > n,
                               "bbox": {"west": west, "south": south + 1e-6,
-                                       "east": east, "north": north}})
-            tiles = tuple((s["zoom"], s["tx"] + dx, s["ty"] + dy)
+                                       "east": cli.normalize_lon(east), "north": north}})
+            tiles = tuple((s["zoom"], (s["tx"] + dx) % (2 ** s["zoom"]), s["ty"] + dy)
                           for s in specs for dx in range(s["grid"]) for dy in range(s["grid"]))
 
         overlay = DesktopApp.__new__(DesktopApp)
@@ -2120,6 +2176,7 @@ class DesktopApp(tk.Tk):
     @staticmethod
     def inkhud_size_key(job: dict) -> tuple:
         return (job["mode"], job["source"], job.get("urlTemplate"), job["style"],
+                bool(job.get("compact_nrf", False)),
                 job["inkhud_tiles"], tuple(s["grid"] for s in job["inkhud_specs"]),
                 tuple(sorted(job["elements"]["include"])), job["contrast"], job["brightness"],
                 job["inkhud_overlay_key"])
@@ -2259,7 +2316,7 @@ class DesktopApp(tk.Tk):
             return None
         tile_data.sort(key=lambda item: item[:3])
         specs = job["inkhud_specs"]
-        uniform = specs and len({s["grid"] for s in specs}) == 1
+        uniform = specs and len({s["grid"] for s in specs}) == 1 and not any(s.get("wrap") for s in specs)
         payloads = self._prepare_tile_payloads(tile_data)
         return self._inkhud_storage_bytes(tile_data, payloads, specs if uniform else None)
 
@@ -2527,7 +2584,8 @@ class DesktopApp(tk.Tk):
     def preview_tile_key(tile: cli.Tile, job: dict) -> tuple:
         return (job.get("source"), job.get("urlTemplate"), tile.z, tile.x, tile.y,
                 job.get("style"), tuple(sorted(job["elements"]["include"])),
-                job["mode"], job["brightness"], job["contrast"], job["threshold"], job.get("colors", 256))
+                job["mode"], job["brightness"], job["contrast"], job["threshold"], job.get("colors", 256),
+                bool(job.get("compact_nrf", False)))
 
     def _preview_cache_get(self, cache: OrderedDict, key: tuple):
         with self.preview_cache_lock:
@@ -2589,6 +2647,9 @@ class DesktopApp(tk.Tk):
         cx_world, cy_world = self.lon_lat_to_world_pixel(self.map_center_lon, self.map_center_lat, zoom)
         tx = int(math.floor((cx_world - width / 2 + cx) / 256))
         ty = int(math.floor((cy_world - height / 2 + cy) / 256))
+        if not 0 <= ty < 2 ** zoom:
+            return
+        tx %= 2 ** zoom
         tiles = self.inkhud2_selected_tiles.setdefault(zoom, set())
         tile = (tx, ty)
         if tile in tiles:
@@ -2604,21 +2665,12 @@ class DesktopApp(tk.Tk):
 
     def _add_grid_tiles(self) -> None:
         z = self.map_zoom
-        try:
-            n = int(self.vars["inkhud_grid"].get().split("x")[0])
-        except (ValueError, AttributeError):
-            n = 3
-        # Compute fractional tile position and round to nearest boundary so the
-        # NxN grid is centered on the map center regardless of zoom level.
-        wx, wy = self.lon_lat_to_world_pixel(self.map_center_lon, self.map_center_lat, z)
-        ftx = wx / 256.0
-        fty = wy / 256.0
-        start_tx = round(ftx) - n // 2
-        start_ty = round(fty) - n // 2
+        n = self._grid_for_zoom(z)
+        start_tx, start_ty = self._inkhud_grid_origin(self.map_center_lon, self.map_center_lat, z, n)
         tiles = self.inkhud2_selected_tiles.setdefault(z, set())
         for ddx in range(n):
             for ddy in range(n):
-                tiles.add((start_tx + ddx, start_ty + ddy))
+                tiles.add(((start_tx + ddx) % (2 ** z), start_ty + ddy))
         self.draw_tile_selection_overlay()
         self.draw_tile_grid_overlay()
         self.update_inkhud_flash_bars()
@@ -3026,7 +3078,7 @@ class DesktopApp(tk.Tk):
     def _grid_for_zoom(self, z: int) -> int:
         """Grid size (g, meaning a gxg tile block) for zoom z: the per-zoom
         override if one is set, otherwise the global grid value."""
-        return self.inkhud_zoom_grids.get(z, self._global_grid())
+        return min(max(1, int(self.inkhud_zoom_grids.get(z, self._global_grid()))), 8, 2 ** z)
 
     @staticmethod
     def _inkhud_grid_origin(lon: float, lat: float, z: int, g: int = 4, anchor_z: int | None = None) -> tuple[int, int]:
@@ -3038,10 +3090,13 @@ class DesktopApp(tk.Tk):
         avoids cross-zoom integer truncation errors that cause coverage gaps.
         """
         n = 2 ** z
+        g = min(max(1, g), n)
+        lat = max(-cli.MAX_MERCATOR_LAT, min(cli.MAX_MERCATOR_LAT, lat))
+        lon = cli.normalize_lon(lon)
         cx = (lon + 180.0) / 360.0 * n
         cy = (1.0 - math.log(math.tan(math.radians(lat)) + 1.0 / math.cos(math.radians(lat))) / math.pi) / 2.0 * n
         gx0 = int(math.floor(cx - g / 2.0 + 0.5))
-        gy0 = int(math.floor(cy - g / 2.0 + 0.5))
+        gy0 = max(0, min(n - g, int(math.floor(cy - g / 2.0 + 0.5))))
         return gx0, gy0
 
     def draw_inkhud_coverage_overlay(self) -> None:
@@ -3177,7 +3232,8 @@ class DesktopApp(tk.Tk):
 
     def render_preview_vector_tile(self, tile: cli.Tile, job: dict[str, Any]):
         elements = tuple(job["elements"]["include"])
-        cache_key = ("openfreemap-vector", tile.z, tile.x, tile.y, job.get("style", "osm-eink"), elements)
+        cache_key = ("openfreemap-vector", tile.z, tile.x, tile.y, job.get("style", "osm-eink"), elements,
+                     bool(job.get("compact_nrf", False)))
         cached = self._preview_cache_get(self.preview_tile_cache, cache_key)
         if cached is not None:
             return cached.copy()
@@ -3189,6 +3245,7 @@ class DesktopApp(tk.Tk):
             retries=2,
             elements=list(elements),
             style=str(job.get("style", "osm-eink")),
+            compact_nrf=bool(job.get("compact_nrf", False)),
         ).convert("RGBA")
         self._preview_cache_put(self.preview_tile_cache, cache_key, rendered.copy())
         return rendered
@@ -3360,7 +3417,7 @@ class DesktopApp(tk.Tk):
             self.after(0, self.finish_export_success)
         except Exception as exc:  # noqa: BLE001 - report worker errors in GUI.
             self.messages.put(f"\nExport failed: {exc}\n")
-            self.after(0, lambda: self.finish_export_failed(str(exc)))
+            self.after(0, lambda error=str(exc): self.finish_export_failed(error))
         finally:
             self.after(0, lambda: self.export_button.configure(state="normal"))
             self.after(0, self.cancel_button.grid_remove)
@@ -3574,7 +3631,7 @@ class DesktopApp(tk.Tk):
                 ))
         except Exception as exc:  # noqa: BLE001
             self.messages.put(f"\nInkHUD2 export failed: {exc}\n")
-            self.after(0, lambda: self.finish_export_failed(str(exc)))
+            self.after(0, lambda error=str(exc): self.finish_export_failed(error))
         finally:
             self.after(0, lambda: self.inkhud_button.configure(state="normal"))
             self.after(0, lambda: self.inkhud_sd_button.configure(state="normal"))
@@ -3594,7 +3651,7 @@ class DesktopApp(tk.Tk):
         # to the SPARSE layout (explicit per-tile origins), which the firmware reads
         # via map_tile_zooms/tx/ty. Both layouts run on the current firmware.
         grid_sizes = {int(spec["grid"]) for spec in zoom_specs}
-        uniform_grid = len(grid_sizes) == 1
+        uniform_grid = len(grid_sizes) == 1 and not any(spec.get("wrap") for spec in zoom_specs)
         style = job["style"]
         try:
             from concurrent.futures import ThreadPoolExecutor, as_completed as futures_as_completed
@@ -3610,14 +3667,8 @@ class DesktopApp(tk.Tk):
             tile_data: list[tuple[int, int, int, list[int]]] = []
             with ThreadPoolExecutor(max_workers=8) as executor:
                 future_map = {}
-                for spec in zoom_specs:
-                    z = spec["zoom"]
-                    x0, y0 = spec["tx"], spec["ty"]
-                    g = int(spec["grid"])
-                    for dy in range(g):
-                        for dx in range(g):
-                            tx, ty = x0 + dx, y0 + dy
-                            future_map[executor.submit(process_tile, z, tx, ty)] = (z, tx, ty)
+                for z, tx, ty in job["inkhud_tiles"]:
+                    future_map[executor.submit(process_tile, z, tx, ty)] = (z, tx, ty)
 
                 for future in futures_as_completed(future_map):
                     if cancel_event and cancel_event.is_set():
@@ -3686,7 +3737,7 @@ class DesktopApp(tk.Tk):
                 ))
         except Exception as exc:  # noqa: BLE001
             self.messages.put(f"\nInkHUD export failed: {exc}\n")
-            self.after(0, lambda: self.finish_export_failed(str(exc)))
+            self.after(0, lambda error=str(exc): self.finish_export_failed(error))
         finally:
             self.after(0, lambda: self.inkhud_button.configure(state="normal"))
             self.after(0, lambda: self.inkhud_sd_button.configure(state="normal"))
@@ -4295,7 +4346,7 @@ class DesktopApp(tk.Tk):
                     "center_lat", "center_lon", "radius_km",
                     "marker_icon", "marker_min_zoom", "marker_max_zoom", "marker_label_text", "marker_label_font_size",
                     "geojson_label_min_zoom", "geojson_label_max_zoom",
-                    "show_inkhud_coverage", "permission",
+                    "show_inkhud_coverage", "permission", "compact_nrf",
                     "collapse_map_source", "collapse_area", "collapse_export_settings",
                     "collapse_map_elements", "collapse_markers",
                 ]
@@ -4333,12 +4384,29 @@ class DesktopApp(tk.Tk):
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("settings", {}), dict):
+                raise ValueError("The session must contain a map settings object.")
+            latitude = float(data.get("map_center_lat", self.map_center_lat))
+            longitude = float(data.get("map_center_lon", self.map_center_lon))
+            zoom = int(data.get("map_zoom", self.map_zoom))
+            if not math.isfinite(latitude) or not math.isfinite(longitude) or not -90 <= latitude <= 90 or not 0 <= zoom <= MAX_PREVIEW_ZOOM:
+                raise ValueError("The session has an invalid map position or zoom.")
+            settings = data.get("settings", {})
+            if settings.get("source", self.vars["source"].get()) not in SOURCES:
+                raise ValueError("The session has an unknown map source.")
+            if settings.get("mode", self.vars["mode"].get()) not in {"inkhud", "inkhud2", "grayscale", "mono", "palette", "original"}:
+                raise ValueError("The session has an unknown export mode.")
+            for name in ("brightness", "contrast", "threshold"):
+                if name in settings and (not math.isfinite(float(settings[name])) or float(settings[name]) <= 0):
+                    raise ValueError(f"The session has an invalid {name} value.")
+            if "compact_nrf" in settings and not isinstance(settings["compact_nrf"], bool):
+                raise ValueError("The compact map setting must be true or false.")
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Load failed", str(exc))
             return
-        self.map_center_lat = float(data.get("map_center_lat", self.map_center_lat))
-        self.map_center_lon = float(data.get("map_center_lon", self.map_center_lon))
-        self.map_zoom = int(data.get("map_zoom", self.map_zoom))
+        self.map_center_lat = cli.clamp(latitude, -cli.MAX_MERCATOR_LAT, cli.MAX_MERCATOR_LAT)
+        self.map_center_lon = cli.normalize_lon(longitude)
+        self.map_zoom = zoom
         settings = data.get("settings", {})
         # Suppress mode-change callbacks that clobber zoom/element values during load
         self.applying_mode_defaults = True
@@ -4355,7 +4423,9 @@ class DesktopApp(tk.Tk):
             for k in ["brightness", "contrast", "threshold"]:
                 if k in settings and k in self.vars:
                     self.vars[k].set(float(settings[k]))
-            for k in ["show_inkhud_coverage", "permission",
+            # Older sessions predate the compact toggle.
+            self.vars["compact_nrf"].set(bool(settings.get("compact_nrf", False)))
+            for k in ["show_inkhud_coverage", "permission", "compact_nrf",
                       "collapse_map_source", "collapse_area", "collapse_export_settings",
                       "collapse_map_elements", "collapse_markers"]:
                 if k in settings and k in self.vars:
@@ -4395,6 +4465,14 @@ class DesktopApp(tk.Tk):
             self.update_inkhud_flash_bars()
         finally:
             self.applying_mode_defaults = False
+        self.brightness_user_changed = "brightness" in settings
+        self.contrast_user_changed = "contrast" in settings
+        source = self.vars["source"].get()
+        self.vars["source_help"].set(SOURCES[source]["help"])
+        if "source_combo" in self.__dict__:
+            self.source_combo.set(SOURCES[source]["label"])
+        if "elements_outer" in self.__dict__:
+            self.update_elements_state()
         if self.marker_placing:
             self._exit_marker_placing()
         self.refresh_marker_list()

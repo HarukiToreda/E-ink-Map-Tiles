@@ -234,7 +234,7 @@ function lines(
   context.setLineDash([]);
 }
 
-function transportation(
+export function transportation(
   context: CanvasRenderingContext2D,
   layer: PreparedLayer | undefined,
   zoom: number,
@@ -252,6 +252,8 @@ function transportation(
     outer: number;
     inner?: number;
     dash?: number[];
+    filter?: (feature: VectorTileFeature) => boolean;
+    pedestrian?: boolean;
   }> = [
     {
       classes: new Set(["motorway", "trunk"]),
@@ -286,11 +288,22 @@ function transportation(
       inner: 1,
     },
     {
+      classes: new Set(["path"]),
+      element: "roads",
+      casing: palette.minorRoadCasing,
+      fill: palette.minorRoad,
+      outer: zoom >= 15 ? 4 : 3,
+      inner: zoom >= 15 ? 2 : 1,
+      filter: (feature) => feature.properties.subclass === "pedestrian",
+      pedestrian: true,
+    },
+    {
       classes: new Set(["track", "path", "footway", "cycleway", "bridleway", "steps"]),
       element: "paths",
       casing: palette.path,
       outer: 1,
       dash: [1, 5],
+      filter: (feature) => feature.properties.subclass !== "pedestrian",
     },
     {
       classes: new Set(["rail"]),
@@ -302,11 +315,19 @@ function transportation(
     },
   ];
   for (const group of groups) {
-    if (!enabled.has(group.element)) continue;
+    if (!enabled.has(group.element) && !(group.pedestrian && enabled.has("paths"))) continue;
     const filter = (feature: VectorTileFeature) =>
-      group.classes.has(String(feature.properties.class ?? ""));
-    lines(context, layer, group.casing, group.outer, view, filter, group.dash);
-    if (group.fill && group.inner)
+      group.classes.has(String(feature.properties.class ?? "")) &&
+      (!group.filter || group.filter(feature));
+    if (eink) {
+      const major = group.classes.has("motorway");
+      const width = major ? (zoom < 12 ? 1 : 3) : Math.max(1, group.outer - (group.inner ?? 0));
+      const dash = group.classes.has("rail") ? [4, 2] : group.dash;
+      lines(context, layer, "#111111", width, view, filter, dash);
+    } else {
+      lines(context, layer, group.casing, group.outer, view, filter, group.dash);
+    }
+    if (!eink && group.fill && group.inner)
       lines(context, layer, group.fill, group.inner, view, filter, group.dash);
   }
 }

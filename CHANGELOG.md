@@ -4,8 +4,8 @@
 
 ### Desktop application
 
-- Desktop defaults to InkHUD, hides Export Tiles in InkHUD modes, and moves About to a small top-right text link.
-- Faster pan/zoom with full-quality prefetch; map-element changes refresh cached, export-matched size calculations.
+- Simpler road strokes are standard; optional nRF Compact reduces overview detail. InkHUD is the desktop default.
+- Faster previews and accurate sizing; sparse route/river labels and improved map detail, saved settings, and exports.
 
 ---
 

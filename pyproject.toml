@@ -13,6 +13,7 @@ dependencies = [
   "mapbox-vector-tile>=2.2",
   "Pillow>=10.4",
   "lz4>=4.0",
+  "numpy>=1.26",
 ]
 
 [project.scripts]

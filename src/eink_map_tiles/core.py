@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 import math
 import shutil
 import tempfile
@@ -9,12 +10,15 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
+from concurrent.futures import Future
 from io import BytesIO
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from .label_layout import (LabelLayout, label_fits, reserve_label, label_seen,
+                           kind_count, visible_paths, path_length, line_candidates)
 
 DEFAULT_URL_TEMPLATE = None
 OPENFREEMAP_VECTOR_TEMPLATE = "https://tiles.openfreemap.org/planet/latest/{z}/{x}/{y}.pbf"
@@ -225,8 +229,9 @@ def render_openfreemap_tile(
     retries: int,
     elements: list[str] | tuple[str, ...] | None = None,
     style: str = "osm-eink",
+    compact_nrf: bool = False,
 ) -> None:
-    image = render_openfreemap_image(tile, user_agent, timeout, retries, elements, style)
+    image = render_openfreemap_image(tile, user_agent, timeout, retries, elements, style, compact_nrf)
     destination.parent.mkdir(parents=True, exist_ok=True)
     image.save(destination, format="PNG", optimize=True)
 
@@ -234,31 +239,44 @@ def render_openfreemap_tile(
 _VECTOR_DATA_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _VECTOR_DATA_CACHE_MAX = 160
 _VECTOR_DATA_CACHE_LOCK = threading.Lock()
+_VECTOR_DATA_INFLIGHT: dict[tuple, Future] = {}
 
 
 def _cached_vector_data(tile: Tile, user_agent: str, timeout: float, retries: int, overzoom: bool) -> dict:
-    """Decoded vector-tile data with a small thread-safe LRU cache. The decoded data
-    is read-only for the drawing code, so re-renders of the same tile (e.g. the flash
-    estimate re-running after a brightness/contrast/element tweak, or the preview and
-    estimate touching the same tile) reuse it instead of re-fetching over the network."""
+    """Share decoded tiles and in-flight requests across preview, estimate and export."""
     key = (tile.z, tile.x, tile.y, overzoom)
     with _VECTOR_DATA_CACHE_LOCK:
         cached = _VECTOR_DATA_CACHE.get(key)
         if cached is not None:
             _VECTOR_DATA_CACHE.move_to_end(key)
             return cached
-    if overzoom:
-        data = fetch_overzoomed_openfreemap_data(tile, user_agent, timeout, retries)
-    else:
-        from mapbox_vector_tile import decode
-        raw = fetch_bytes(tile_url(OPENFREEMAP_VECTOR_TEMPLATE, tile), user_agent, timeout, retries)
-        data = decode(raw, default_options={"y_coord_down": True}) if raw else {}
-    with _VECTOR_DATA_CACHE_LOCK:
-        _VECTOR_DATA_CACHE[key] = data
-        _VECTOR_DATA_CACHE.move_to_end(key)
-        while len(_VECTOR_DATA_CACHE) > _VECTOR_DATA_CACHE_MAX:
-            _VECTOR_DATA_CACHE.popitem(last=False)
-    return data
+        pending = _VECTOR_DATA_INFLIGHT.get(key)
+        owner = pending is None
+        if owner:
+            pending = Future()
+            _VECTOR_DATA_INFLIGHT[key] = pending
+    if not owner:
+        return pending.result()
+    try:
+        if overzoom:
+            data = fetch_overzoomed_openfreemap_data(tile, user_agent, timeout, retries)
+        else:
+            from mapbox_vector_tile import decode
+            raw = fetch_bytes(tile_url(OPENFREEMAP_VECTOR_TEMPLATE, tile), user_agent, timeout, retries)
+            data = decode(raw, default_options={"y_coord_down": True}) if raw else {}
+        with _VECTOR_DATA_CACHE_LOCK:
+            _VECTOR_DATA_CACHE[key] = data
+            _VECTOR_DATA_CACHE.move_to_end(key)
+            while len(_VECTOR_DATA_CACHE) > _VECTOR_DATA_CACHE_MAX:
+                _VECTOR_DATA_CACHE.popitem(last=False)
+        pending.set_result(data)
+        return data
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _VECTOR_DATA_CACHE_LOCK:
+            _VECTOR_DATA_INFLIGHT.pop(key, None)
 
 
 def render_openfreemap_image(
@@ -268,6 +286,7 @@ def render_openfreemap_image(
     retries: int,
     elements: list[str] | tuple[str, ...] | None = None,
     style: str = "osm-eink",
+    compact_nrf: bool = False,
 ):
     from PIL import Image, ImageDraw
 
@@ -289,18 +308,34 @@ def render_openfreemap_image(
         draw_waterways(draw, data, tile.z, "#6f7d77")
     if "buildings" in selected and not topo:
         draw_polygon_layer(draw, data, "building", "#d0d5cf", "#222222")
-    if "boundaries" in selected:
+    if "boundaries" in selected and (not compact_nrf or tile.z <= 10 or tile.z >= 14):
         draw_line_layer(draw, data, "boundary", "#7d8781" if tile.z <= 6 else "#929c96", width=1)
     if {"roads", "highways", "paths", "transit"} & selected:
-        draw_transportation(draw, data, tile.z, selected, topo=topo)
+        if compact_nrf:
+            draw_compact_transportation(draw, data, tile.z, selected, topo=topo)
+        else:
+            draw_transportation(draw, data, tile.z, selected, topo=topo)
+    shared_placed = LabelLayout()
+    if "pois" in selected and tile.z >= 13:
+        # Reserve marker ink before any text so labels cannot cover useful POI dots.
+        for feature in data.get("poi", {}).get("features", []):
+            point = representative_point(feature.get("geometry", {}))
+            if point and label_text(feature.get("properties", {})):
+                x, y = scale_point(point)
+                if 0 <= x < 256 and 0 <= y < 256:
+                    reserve_label(shared_placed, (x - 2, y - 2, x + 2, y + 2), "poi-dot", "", anchor=(x, y))
     if "labels" in selected:
-        draw_labels(draw, data, tile.z, load_label_font(tile.z))
-        shared_placed: list[tuple[int, int]] = []
-        if "paths" in selected:
-            draw_transportation_names(image, draw, data, tile.z, load_label_font(tile.z, small=True), shared_placed)
-        draw_waterway_names(image, draw, data, tile.z, load_label_font(tile.z, small=True), shared_placed)
+        draw_labels(draw, data, tile.z, load_label_font(tile.z), include_water="water" in selected, placed=shared_placed)
     if "pois" in selected:
-        draw_pois(draw, data, tile.z, load_label_font(tile.z, small=True))
+        draw_pois(draw, data, tile.z, load_label_font(tile.z, small=True), shared_placed)
+    if "labels" in selected:
+        font = load_label_font(tile.z, small=True)
+        draw_route_shields(image, draw, data, tile.z, font, shared_placed, selected)
+        if "water" in selected:
+            draw_waterway_names(image, draw, data, tile.z, font, shared_placed)
+        draw_street_names(image, draw, data, tile.z, font, shared_placed, selected)
+        if "paths" in selected:
+            draw_transportation_names(image, draw, data, tile.z, font, shared_placed)
     return image
 
 
@@ -314,15 +349,9 @@ def supports_vector_overzoom(style: str | None) -> bool:
 
 
 def fetch_overzoomed_openfreemap_data(tile: Tile, user_agent: str, timeout: float, retries: int) -> dict:
-    from mapbox_vector_tile import decode
-
-    zoom_delta = tile.z - OPENFREEMAP_MAX_DETAIL_ZOOM
-    scale = 2**zoom_delta
-    parent_tile = Tile(z=OPENFREEMAP_MAX_DETAIL_ZOOM, x=tile.x // scale, y=tile.y // scale)
-    raw = fetch_bytes(tile_url(OPENFREEMAP_VECTOR_TEMPLATE, parent_tile), user_agent, timeout, retries)
-    if not raw:
-        return {}
-    data = decode(raw, default_options={"y_coord_down": True})
+    scale = 2 ** (tile.z - OPENFREEMAP_MAX_DETAIL_ZOOM)
+    parent = Tile(z=OPENFREEMAP_MAX_DETAIL_ZOOM, x=tile.x // scale, y=tile.y // scale)
+    data = _cached_vector_data(parent, user_agent, timeout, retries, False)
     return overzoom_vector_data(data, tile, scale)
 
 
@@ -496,9 +525,24 @@ def draw_polygon_layer(draw, data: dict, layer_name: str, fill: str, outline: st
 def draw_polygon(draw, rings: list, fill: str, outline: str | None) -> None:
     if not rings:
         return
-    outer = [scale_point(point) for point in rings[0]]
-    if len(outer) >= 3:
-        draw.polygon(outer, fill=fill, outline=outline)
+    from PIL import Image, ImageDraw
+
+    scaled = [[scale_point(point) for point in ring] for ring in rings]
+    if len(scaled[0]) < 3:
+        return
+    # Rasterize the whole polygon as a mask so holes preserve underlying land,
+    # roads, and other layers instead of painting them as water/buildings.
+    mask = Image.new("1", (256, 256), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.polygon(scaled[0], fill=1)
+    for hole in scaled[1:]:
+        if len(hole) >= 3:
+            mask_draw.polygon(hole, fill=0)
+    draw.bitmap((0, 0), mask, fill=fill)
+    if outline is not None:
+        for ring in scaled:
+            if len(ring) >= 3:
+                draw.line(ring + [ring[0]], fill=outline, width=1)
 
 
 def draw_line_layer(draw, data: dict, layer_name: str, color: str, width: int = 1) -> None:
@@ -532,22 +576,20 @@ def draw_waterways(draw, data: dict, z: int, color: str) -> None:
 def draw_transportation(draw, data: dict, z: int, elements: set[str], topo: bool = False) -> None:
     if z <= 5 and not topo:
         return
-    path_style = ("#424a45", None, 1, 0) if topo else ("#707a74", None, 1, 0)
+    # Stroke optimization is standard, independent of the optional detail filter.
+    # Keep class hierarchy and trail/transit symbols without duplicate casings.
+    path_style = ("#111111", None, 1, 0)
     class_styles = {
-        "motorway": ("#9ea7a1", None, 1, 0) if z < 12 else ("#5c655f", "#fbfbf8", 5, 3),
-        "trunk": ("#a9b1ab", None, 1, 0) if z < 12 else ("#68716b", "#fbfbf8", 5, 3),
-        "primary": ("#888888", None, 1, 0) if z < 12 else ("#747e77", "#fbfbf8", 4, 2),
-        "secondary": ("#9aa49e", "#ffffff", 2, 1) if topo else ("#8b948e", "#ffffff", 3, 1),
-        "tertiary": ("#adb6b0", "#ffffff", 2, 1) if topo else ("#9aa29c", "#ffffff", 3, 1),
-        "minor": ("#c8d0ca", None, 1, 0) if topo else ("#888888", "#ffffff", 2, 1),
-        "service": ("#d3dad5", None, 1, 0) if topo else ("#888888", "#ffffff", 2, 1),
-        "track": path_style,
-        "path": path_style,
-        "footway": path_style,
-        "cycleway": path_style,
-        "bridleway": path_style,
-        "steps": path_style,
-        "rail": ("#4f5752", "#f6f6f3", 2, 1),
+        "motorway": ("#111111", None, 1 if z < 12 else 3, 0),
+        "trunk": ("#111111", None, 1 if z < 12 else 3, 0),
+        "primary": ("#111111", None, 1 if z < 12 else 2, 0),
+        "secondary": ("#111111", None, 2, 0),
+        "tertiary": ("#111111", None, 2, 0),
+        "minor": ("#111111", None, 1, 0),
+        "service": ("#111111", None, 1, 0),
+        "track": path_style, "path": path_style, "footway": path_style,
+        "cycleway": path_style, "bridleway": path_style, "steps": path_style,
+        "rail": ("#111111", None, 1, 0),
     }
     line_jobs = []
     path_classes = {"track", "path", "footway", "cycleway", "bridleway", "steps"}
@@ -555,11 +597,7 @@ def draw_transportation(draw, data: dict, z: int, elements: set[str], topo: bool
         properties = feature.get("properties", {})
         road_class = properties.get("class", "")
         subclass = properties.get("subclass", "")
-        # Pedestrian ways (plazas, promenades, and temporary event-city streets such
-        # as Black Rock City) arrive as class="path"/subclass="pedestrian". These are
-        # real streets, so draw them as solid light lines with a casing rather than the
-        # thin dashed style used for hiking trails/footways — otherwise the whole street
-        # grid reads as faint dotted lines instead of streets.
+        # Pedestrian streets are solid; walking trails keep their dashed symbol.
         pedestrian_street = road_class == "path" and subclass == "pedestrian"
         if z < 12 and road_class not in {"motorway", "trunk", "primary"} and not (topo and road_class in path_classes):
             continue
@@ -567,20 +605,21 @@ def draw_transportation(draw, data: dict, z: int, elements: set[str], topo: bool
             continue
         if road_class in {"secondary", "tertiary", "minor", "service"} and "roads" not in elements:
             continue
-        if road_class in path_classes and "paths" not in elements:
+        if pedestrian_street and not ({"roads", "paths"} & elements):
             continue
-        if road_class == "rail" and "transit" not in elements:
+        if road_class in path_classes and not pedestrian_street and "paths" not in elements:
             continue
-        casing, fill, casing_width, fill_width = class_styles.get(road_class, ("#aeb6b0", "#ffffff", 2, 1))
+        if road_class in {"rail", "ferry", "aerialway", "cable_car"} and "transit" not in elements:
+            continue
+        if road_class not in class_styles and road_class not in {"ferry", "aerialway", "cable_car"} and "roads" not in elements:
+            continue
+        casing, fill, casing_width, fill_width = class_styles.get(road_class, ("#111111", None, 1, 0))
         if pedestrian_street:
-            if topo:
-                casing, fill, casing_width, fill_width = ("#aab1ab", "#eef0ec", 2, 1)
-            else:
-                casing_width, fill_width = (4, 2) if z >= 15 else (3, 1)
-                casing, fill = ("#b7bdb7", "#ffffff")
-        dashed = road_class in path_classes and not pedestrian_street
-        dash = 2 if topo and dashed else 1
-        gap = 4 if topo and dashed else 5
+            casing_width = 2 if z >= 15 else 1
+        transit = road_class in {"rail", "ferry", "aerialway", "cable_car"}
+        dashed = (road_class in path_classes and not pedestrian_street) or transit
+        dash = 4 if transit else (2 if topo and dashed else 1)
+        gap = 2 if transit else (4 if topo and dashed else 5)
         line_jobs.append((feature.get("geometry", {}), casing, fill, casing_width, fill_width, dashed, dash, gap))
 
     for geometry, casing, _fill, casing_width, _fill_width, dashed, dash, gap in line_jobs:
@@ -588,6 +627,22 @@ def draw_transportation(draw, data: dict, z: int, elements: set[str], topo: bool
     for geometry, _casing, fill, _casing_width, fill_width, dashed, dash, gap in line_jobs:
         if fill and fill_width > 0:
             draw_geometry_lines(draw, geometry, fill, fill_width, dashed=dashed, dash=dash, gap=gap)
+
+
+def draw_compact_transportation(draw, data: dict, z: int, elements: set[str], topo: bool = False) -> None:
+    """Optional overview detail reduction; close views use the standard renderer."""
+    if z >= 14:
+        draw_transportation(draw, data, z, elements, topo=topo)
+        return
+    overview_classes = {"motorway", "trunk", "primary", "secondary", "tertiary"}
+    features = []
+    for feature in data.get("transportation", {}).get("features", []):
+        properties = feature.get("properties", {})
+        pedestrian = properties.get("class") == "path" and properties.get("subclass") == "pedestrian"
+        if properties.get("class") in overview_classes or pedestrian:
+            features.append(feature)
+    filtered = {"transportation": {"features": features}}
+    draw_transportation(draw, filtered, z, elements, topo=topo)
 
 
 def draw_geometry_lines(
@@ -639,51 +694,34 @@ def draw_dashed_line(draw, points: list[tuple[int, int]], color: str, width: int
             distance += dash + gap
 
 
-def draw_labels(draw, data: dict, z: int, font) -> None:
+def draw_labels(draw, data: dict, z: int, font, include_water: bool = True, placed=None) -> list:
+    placed = LabelLayout() if placed is None else placed
     if z < 4:
-        return
-    max_labels = 18 if z < 6 else 14 if z < 10 else 24
-    labels_drawn = 0
+        return placed
     candidates = []
-    seen = set()
-    for feature in data.get("place", {}).get("features", []):
-        properties = feature.get("properties", {})
-        geometry = feature.get("geometry", {})
-        point = representative_point(geometry)
-        name = label_text(properties)
-        label_class = properties.get("class", "")
-        if not point or not name:
-            continue
-        key = (label_class, name)
-        if key in seen:
-            continue
-        seen.add(key)
-        candidates.append((label_priority(properties, z), properties.get("rank", 99), name, point, label_class))
-
-    for _priority, _rank, name, point, label_class in sorted(candidates):
-        if labels_drawn >= max_labels:
-            return
-        x, y = scale_point(point)
-        if x < -80 or x > 256 or y < -20 or y > 256:
-            continue
-        draw_readable_text(draw, (x, y), name, font, fill="#111111", stroke_width=2)
-        labels_drawn += 1
-
-    for feature in data.get("water_name", {}).get("features", []):
-        if labels_drawn >= max_labels:
-            return
-        geometry = feature.get("geometry", {})
-        point = representative_point(geometry)
-        name = label_text(feature.get("properties", {}))
-        if not point or not name:
+    for layer in ("place", "water_name") if include_water else ("place",):
+        for feature in data.get(layer, {}).get("features", []):
+            props = feature.get("properties", {})
+            point = representative_point(feature.get("geometry", {}))
+            name = label_text(props, limit=10_000)
+            if point and name:
+                candidates.append((layer != "place", label_priority(props, z),
+                                   props.get("rank", 99), name, point, layer))
+    for _, _, _, name, point, layer in sorted(candidates):
+        kind = "place" if layer == "place" else "water"
+        if label_seen(placed, kind, name.casefold()) or kind_count(placed, kind) >= (14 if kind == "place" else 2):
             continue
         x, y = scale_point(point)
-        if x < -80 or x > 256 or y < -20 or y > 256:
-            continue
-        draw_readable_text(draw, (x, y), name, font, fill="#111111", stroke_width=2)
-        labels_drawn += 1
-
-    # Waterway names drawn rotated along the river — handled separately below
+        # Keep the full name near its true anchor, never clipped at a tile boundary.
+        for dx, dy in ((0, 0), (-_text_size(font, name)[0] / 2, 0), (0, -14)):
+            anchor = (round(x + dx), round(y + dy))
+            b = draw.textbbox(anchor, name, font=font, stroke_width=2)
+            if not label_fits(placed, b):
+                continue
+            draw_readable_text(draw, anchor, name, font, fill="#111111", stroke_width=2)
+            reserve_label(placed, b, kind, name, anchor=(x, y))
+            break
+    return placed
 
 
 def label_priority(properties: dict, z: int) -> int:
@@ -731,9 +769,10 @@ def _wrap_label(name: str, font, max_w: int = 84, max_lines: int | None = None) 
     return lines
 
 
-def draw_pois(draw, data: dict, z: int, font) -> None:
+def draw_pois(draw, data: dict, z: int, font, shared_placed=None) -> None:
     if z < 13:
         return
+    shared_placed = LabelLayout() if shared_placed is None else shared_placed
     # Draw the most important POIs first (lower rank = more important) so that when
     # labels collide the significant camps/landmarks keep their name and minor ones
     # fall back to a plain dot. Keeps dense areas (e.g. Black Rock City) legible.
@@ -765,7 +804,7 @@ def draw_pois(draw, data: dict, z: int, font) -> None:
             continue
         block_w = max(_text_size(font, ln)[0] for ln in lines)
         block_h = line_h * len(lines) + leading * (len(lines) - 1)
-        if block_w > 253:
+        if block_w > 246 or block_h > 240:
             continue  # too wide for a tile even wrapped — dot only
         # Center the block horizontally under the dot, clamped inside the tile.
         half = block_w / 2
@@ -776,7 +815,8 @@ def draw_pois(draw, data: dict, z: int, font) -> None:
             top = y - 3 - 2 - block_h
         top = int(max(1, min(top, 255 - block_h)))
         box = (int(cx - half), top, int(cx + half), top + block_h)
-        if any(_boxes_overlap(box, pb) for pb in placed):
+        box = (box[0] - 2, box[1] - 2, box[2] + 2, box[3] + 2)
+        if not label_fits(shared_placed, box) or any(_boxes_overlap(box, pb) for pb in placed):
             continue  # would collide with an already-placed label — dot only
         cur_y = top
         for ln in lines:
@@ -784,30 +824,18 @@ def draw_pois(draw, data: dict, z: int, font) -> None:
             draw_readable_text(draw, (int(cx - lw / 2), cur_y), ln, font, fill="#111111", stroke_width=2)
             cur_y += line_h + leading
         placed.append(box)
+        reserve_label(shared_placed, box, "poi", name, anchor=(x, y))
         labels_drawn += 1
 
 
 def _geometry_angle(geometry: dict, frac: float = 0.5) -> float:
-    """Return the angle in degrees of a line geometry at the given fractional position. Range [-90, 90]."""
-    geo_type = geometry.get("type")
-    coords = geometry.get("coordinates", [])
-    if geo_type == "LineString" and len(coords) >= 2:
-        pts = coords
-    elif geo_type == "MultiLineString" and coords and len(coords[0]) >= 2:
-        pts = coords[0]
-    else:
+    """Tangent angle at an actual distance along the line, kept upright for text."""
+    p1 = _line_point_at(geometry, max(0.0, frac - .02))
+    p2 = _line_point_at(geometry, min(1.0, frac + .02))
+    if p1 is None or p2 is None:
         return 0.0
-    mid = int(round(frac * (len(pts) - 1)))
-    mid = max(0, min(mid, len(pts) - 1))
-    p1 = pts[max(0, mid - 1)]
-    p2 = pts[min(len(pts) - 1, mid + 1)]
-    x1, y1 = scale_point(p1)
-    x2, y2 = scale_point(p2)
-    dx, dy = x2 - x1, y2 - y1
-    if dx == 0 and dy == 0:
-        return 0.0
-    angle = math.degrees(math.atan2(dy, dx))
-    # Normalise to [-90, 90] so text is never rendered upside-down
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    angle = math.degrees(math.atan2(dy, dx)) if dx or dy else 0.0
     if angle > 90:
         angle -= 180
     elif angle < -90:
@@ -815,158 +843,151 @@ def _geometry_angle(geometry: dict, frac: float = 0.5) -> float:
     return angle
 
 
-def draw_transportation_names(image, draw, data: dict, z: int, font, placed_all: list | None = None) -> None:
-    """Draw named trail/path labels rotated along the trail direction (z == 16 only)."""
+def _line_text(image, name, paths, font, placed, kind):
+    """Fit actual rotated ink bounds to a straight visible stretch of the feature."""
+    from PIL import Image, ImageDraw
+    bbox = font.getbbox(name)
+    width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    if width > 174 or not width:
+        return False
+    for _, x, y, angle, _ in line_candidates(paths, width + 4, curved=True):
+        sprite = Image.new("RGBA", (width + 8, height + 8))
+        ImageDraw.Draw(sprite).text((4 - bbox[0], 4 - bbox[1]), name, font=font,
+                                   fill="#111111", stroke_width=1, stroke_fill="white")
+        sprite = sprite.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
+        sprite = sprite.crop(sprite.getbbox())
+        # A small normal offset keeps a river name associated with its watercourse.
+        for offset in (0, 8, -8) if kind == "water" else (0,):
+            cx = x - math.sin(math.radians(angle)) * offset
+            cy = y + math.cos(math.radians(angle)) * offset
+            left, top = round(cx - sprite.width / 2), round(cy - sprite.height / 2)
+            box = (left, top, left + sprite.width, top + sprite.height)
+            if label_fits(placed, box):
+                image.paste(sprite, (left, top), sprite)
+                reserve_label(placed, box, kind, name, anchor=(x, y, angle))
+                return True
+    return False
+
+
+def _named_lines(data, layer, allowed):
+    groups = {}
+    for feature in data.get(layer, {}).get("features", []):
+        props = feature.get("properties", {})
+        if not allowed(props):
+            continue
+        name = label_text(props, limit=10_000)
+        paths = visible_paths(feature.get("geometry", {}))
+        if name and paths:
+            groups.setdefault(name, []).extend(paths)
+    return sorted(groups.items(), key=lambda pair: (-sum(path_length(p) for p in pair[1]), pair[0]))
+
+
+def draw_street_names(image, draw, data: dict, z: int, font, placed_all=None, elements=None) -> None:
     if z < 15:
         return
-    from PIL import Image, ImageDraw
+    placed_all = LabelLayout() if placed_all is None else placed_all
+    selected = set(MAP_ELEMENTS) if elements is None else set(elements)
+    def allowed(props):
+        cls = props.get("class", "")
+        if cls in {"motorway", "trunk", "primary"}:
+            return "highways" in selected
+        if cls in {"path", "track", "footway", "cycleway", "bridleway", "steps"}:
+            return props.get("subclass") == "pedestrian" and bool({"roads", "paths"} & selected)
+        return cls not in {"rail", "ferry", "aerialway", "cable_car"} and "roads" in selected
+    count = 0
+    for name, paths in _named_lines(data, "transportation_name", allowed):
+        if _line_text(image, name, paths, font, placed_all, "street"):
+            count += 1
+            if count >= 3:
+                break
 
-    path_classes = {"path", "track", "footway", "cycleway", "bridleway", "steps"}
-    if placed_all is None:
-        placed_all = []
-    overlap_spacing = 50  # minimum px to avoid drawing two labels on top of each other
-    # Minimum px between repeated labels of the same trail
-    repeat_spacing = 130 if z >= 16 else 100
 
-    # Sample many evenly-spaced positions so long trails get multiple repeats
-    candidate_fracs = [i / 20 for i in range(1, 20)]  # 0.05, 0.10, … 0.95
-
-    for feature in data.get("transportation_name", {}).get("features", []):
-        properties = feature.get("properties", {})
-        if properties.get("class", "") not in path_classes:
-            continue
-        name = label_text(properties)
-        if not name:
-            continue
-        geometry = feature.get("geometry", {})
-
-        try:
-            bbox = font.getbbox(name)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-        except AttributeError:
-            text_w, text_h = len(name) * 6, 10
-
-        pad = 4
-        placed_this_trail: list[tuple[int, int]] = []
-
-        for frac in candidate_fracs:
-            pt = _line_point_at(geometry, frac)
-            if pt is None:
-                continue
-            cx, cy = scale_point(pt)
-            if not (0 <= cx <= 256 and 0 <= cy <= 256):
-                continue
-            # Skip sharp bends
-            angle = _geometry_angle(geometry, frac)
-            angle_before = _geometry_angle(geometry, max(0.0, frac - 0.15))
-            angle_after = _geometry_angle(geometry, min(1.0, frac + 0.15))
-            bend = abs(angle_after - angle_before)
-            if bend > 180:
-                bend = 360 - bend
-            if bend > 30:
-                continue
-            # Don't repeat same trail too close
-            if any(abs(cx - ex) + abs(cy - ey) < repeat_spacing for ex, ey in placed_this_trail):
-                continue
-            # Don't overlap any other trail's label
-            if any(abs(cx - ex) + abs(cy - ey) < overlap_spacing for ex, ey in placed_all):
-                continue
-            scratch = Image.new("RGBA", (text_w + pad * 2, text_h + pad * 2), (0, 0, 0, 0))
-            sd = ImageDraw.Draw(scratch)
-            for ddx in (-1, 0, 1):
-                for ddy in (-1, 0, 1):
-                    if ddx or ddy:
-                        sd.text((pad + ddx, pad + ddy), name, font=font, fill=(255, 255, 255, 220))
-            sd.text((pad, pad), name, font=font, fill=(17, 17, 17, 255))
-            rotated = scratch.rotate(-angle, expand=True, resample=Image.BICUBIC)
-            rw, rh = rotated.size
-            px_ = cx - rw // 2
-            py_ = cy - rh // 2
-            if px_ < 0 or py_ < 0 or px_ + rw > 256 or py_ + rh > 256:
-                continue
-            image.paste(rotated, (px_, py_), rotated)
-            placed_this_trail.append((cx, cy))
-            placed_all.append((cx, cy))
+def draw_transportation_names(image, draw, data: dict, z: int, font, placed_all=None) -> None:
+    if z < 15:
+        return
+    placed_all = LabelLayout() if placed_all is None else placed_all
+    count = 0
+    for name, paths in _named_lines(data, "transportation_name", lambda p:
+            p.get("class") in {"path", "track", "footway", "cycleway", "bridleway", "steps"}
+            and p.get("subclass") != "pedestrian"):
+        if _line_text(image, name, paths, font, placed_all, "trail"):
+            count += 1
+            if count >= 2:
+                break
 
 
 def draw_waterway_names(image, draw, data: dict, z: int, font, placed_all: list) -> None:
-    """Draw waterway names rotated along the river/creek direction, avoiding other labels."""
-    if z < 15:
+    if z < 13:
         return
-    from PIL import Image, ImageDraw
+    allowed = {"river", "canal", "stream"}
+    groups = _named_lines(data, "waterway", lambda p: p.get("class", "river") in allowed)
+    # Main rivers take precedence over small streams regardless of source order.
+    priorities = {}
+    for f in data.get("waterway", {}).get("features", []):
+        name = label_text(f.get("properties", {}), limit=10_000)
+        priority = {"river": 0, "canal": 1}.get(f.get("properties", {}).get("class", "river"), 2)
+        priorities[name] = min(priority, priorities.get(name, 9))
+    count = kind_count(placed_all, "water")
+    for name, paths in sorted(groups, key=lambda p: (priorities[p[0]], -sum(path_length(x) for x in p[1]), p[0])):
+        if count >= 2:
+            break
+        if z == 13 and priorities[name] == 2 and max(map(path_length, paths)) < 100:
+            continue  # Only substantial named streams need overview labels.
+        if not label_seen(placed_all, "water", name.casefold()) and _line_text(image, name, paths, font, placed_all, "water"):
+            count += 1
 
-    repeat_spacing = 300 if z >= 16 else 220
-    overlap_spacing = 120
-    # Skip waterway labels entirely if the tile already has many trail labels placed
-    if len(placed_all) > 8:
+
+def _route_identity(props):
+    ref = str(props.get("ref") or props.get("route_1_ref") or "").strip()
+    # Keep one concise identity for a shared route, retaining supplied network prefixes.
+    ref = ref.split(";")[0].strip()
+    network = str(props.get("route_1_network") or props.get("network") or "")
+    if not ref or len(ref) > 12:
+        return None
+    if ref.isdigit():
+        parts = network.split(":")
+        if network == "US:I":
+            ref = "I-" + ref
+        elif network == "US:US":
+            ref = "US " + ref
+        elif len(parts) >= 2 and parts[0] == "US" and len(parts[1]) == 2:
+            ref = ("CR " if len(parts) > 2 else parts[1] + " ") + ref
+    return network, ref
+
+
+def draw_route_shields(image, draw, data, z, font, placed, elements=None):
+    if z < 13 or (elements is not None and "highways" not in elements):
         return
-
-    candidate_fracs = [i / 20 for i in range(1, 20)]
-    seen_waterway_names: set[str] = set()
-
-    for feature in data.get("waterway", {}).get("features", []):
-        props = feature.get("properties", {})
-        name = label_text(props)
-        if not name:
+    groups = {}
+    for f in data.get("transportation_name", {}).get("features", []):
+        props = f.get("properties", {})
+        priority = {"motorway": 0, "trunk": 1, "primary": 2}.get(props.get("class"))
+        identity = _route_identity(props)
+        if priority is None or identity is None:
             continue
-        geometry = feature.get("geometry", {})
-
-        try:
-            bbox = font.getbbox(name)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-        except AttributeError:
-            text_w, text_h = len(name) * 6, 10
-
-        pad = 3
-        first_for_this_name = name not in seen_waterway_names
-        placed_this_feature: list[tuple[int, int]] = []
-
-        # Score every candidate position by bend — sort flattest first so the label
-        # lands on the straightest stretch and the full name fits cleanly.
-        scored: list[tuple[float, float, int, int, float]] = []  # (bend, frac, cx, cy, angle)
-        for frac in candidate_fracs:
-            pt = _line_point_at(geometry, frac)
-            if pt is None:
+        paths = visible_paths(f.get("geometry", {}))
+        group = groups.setdefault(identity, [priority, []])
+        group[0] = min(priority, group[0])
+        group[1].extend(paths)
+    count = 0
+    for identity, (priority, paths) in sorted(groups.items(), key=lambda p: (p[1][0], -sum(path_length(x) for x in p[1][1]), p[0])):
+        text = identity[1]
+        bbox = font.getbbox(text)
+        width, height = bbox[2] - bbox[0] + 6, bbox[3] - bbox[1] + 6
+        for _, x, y, _, _ in line_candidates(paths):
+            if any(r["kind"] == "route" and math.dist((x, y), r["anchor"][:2]) < 95 for r in getattr(placed, "records", [])):
                 continue
-            cx, cy = scale_point(pt)
-            if not (-10 <= cx <= 266 and -10 <= cy <= 266):
+            left, top = round(x - width / 2), round(y - height / 2)
+            box = (left, top, left + width, top + height)
+            if not label_fits(placed, box):
                 continue
-            angle = _geometry_angle(geometry, frac)
-            angle_before = _geometry_angle(geometry, max(0.0, frac - 0.15))
-            angle_after = _geometry_angle(geometry, min(1.0, frac + 0.15))
-            bend = abs(angle_after - angle_before)
-            if bend > 180:
-                bend = 360 - bend
-            scored.append((bend, frac, cx, cy, angle))
-        scored.sort(key=lambda s: s[0])  # flattest first
-
-        for bend, frac, cx, cy, angle in scored:
-            if bend > 35:
-                break  # remainder are all worse — stop
-            if not first_for_this_name:
-                if any(abs(cx - ex) + abs(cy - ey) < repeat_spacing for ex, ey in placed_this_feature):
-                    continue
-            if any(abs(cx - ex) + abs(cy - ey) < overlap_spacing for ex, ey in placed_all):
-                continue
-
-            scratch = Image.new("RGBA", (text_w + pad * 2, text_h + pad * 2), (0, 0, 0, 0))
-            sd = ImageDraw.Draw(scratch)
-            for ddx in (-2, -1, 0, 1, 2):
-                for ddy in (-2, -1, 0, 1, 2):
-                    if ddx or ddy:
-                        sd.text((pad + ddx, pad + ddy), name, font=font, fill=(255, 255, 255, 220))
-            sd.text((pad, pad), name, font=font, fill=(17, 17, 17, 255))
-            rotated = scratch.rotate(-angle, expand=True, resample=Image.BICUBIC)
-            rw, rh = rotated.size
-            px_ = cx - rw // 2
-            py_ = cy - rh // 2
-            image.paste(rotated, (max(0, px_), max(0, py_)), rotated)
-            seen_waterway_names.add(name)
-            first_for_this_name = False
-            placed_this_feature.append((cx, cy))
-            placed_all.append((cx, cy))
+            draw.rounded_rectangle(box, radius=2, fill="white", outline="#111111", width=1)
+            draw.text((left + 3 - bbox[0], top + 3 - bbox[1]), text, font=font, fill="#111111")
+            reserve_label(placed, box, "route", text, key=identity, anchor=(x, y))
+            count += 1
+            break
+        if count >= 2:
+            break
 
 
 def load_label_font(z: int, small: bool = False):
@@ -1000,17 +1021,39 @@ def draw_readable_text(draw, xy: tuple[int, int], text: str, font, fill: str, st
 
 
 def _line_point_at(geometry: dict, frac: float) -> list[float] | None:
-    """Return the point at fractional position along a line geometry."""
-    geo_type = geometry.get("type")
-    coords = geometry.get("coordinates", [])
-    if geo_type == "LineString" and coords:
-        pts = coords
-    elif geo_type == "MultiLineString" and coords and coords[0]:
-        pts = coords[0]
+    """Interpolate by distance, so two-vertex streets can be labeled in the middle."""
+    coordinates = geometry.get("coordinates", [])
+    if geometry.get("type") == "LineString":
+        lines = [coordinates]
+    elif geometry.get("type") == "MultiLineString":
+        lines = coordinates
     else:
         return None
-    idx = int(round(frac * (len(pts) - 1)))
-    return pts[max(0, min(idx, len(pts) - 1))]
+    cached = geometry.get("_label_line_metrics")
+    if cached is not None and cached[0] is coordinates:
+        _, points, distances = cached
+    else:
+        measured = []
+        for line in lines:
+            if len(line) < 2:
+                continue
+            distances = [0.0]
+            for first, second in zip(line, line[1:]):
+                distances.append(distances[-1] + math.hypot(second[0] - first[0], second[1] - first[1]))
+            measured.append((line, distances))
+        if not measured:
+            return None
+        points, distances = max(measured, key=lambda item: item[1][-1])
+        # Coordinate identity prevents a parent's cached metrics being reused for
+        # an overzoomed child's transformed geometry. Semantic source data is unchanged.
+        geometry["_label_line_metrics"] = (coordinates, points, distances)
+    target = max(0.0, min(1.0, frac)) * distances[-1]
+    index = max(1, min(len(points) - 1, bisect_left(distances, target)))
+    first, second = points[index - 1], points[index]
+    segment = distances[index] - distances[index - 1]
+    fraction = (target - distances[index - 1]) / segment if segment else 0.0
+    return [first[0] + fraction * (second[0] - first[0]),
+            first[1] + fraction * (second[1] - first[1])]
 
 
 def representative_point(geometry: dict) -> list[float] | None:
@@ -1270,7 +1313,8 @@ def download_tiles(
         with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as temp_file:
             temp_path = Path(temp_file.name)
         if source == "openfreemap-vector":
-            render_openfreemap_tile(tile, temp_path, DEFAULT_USER_AGENT, 30.0, 3, include_elements, style=style)
+            render_openfreemap_tile(tile, temp_path, DEFAULT_USER_AGENT, 30.0, 3, include_elements,
+                                    style=style, compact_nrf=bool(job.get("compact_nrf", False)))
         else:
             if not url_template:
                 raise RuntimeError("url_template is required for XYZ source")
