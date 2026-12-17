@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Browser Web UI
+
+- OpenFreeMap download estimates avoid prefetching, warn near the limit, and stop downloads at 250 MB. ([#2](https://github.com/HarukiToreda/E-ink-Map-Tiles/pull/2))
+- Added zoom buttons, steadier drag panning, and clearer buildings and labels with fewer overlaps. ([#3](https://github.com/HarukiToreda/E-ink-Map-Tiles/pull/3))
+
 ### Desktop application
 
 - Simpler road strokes are standard; optional nRF Compact reduces overview detail. InkHUD is the desktop default.
