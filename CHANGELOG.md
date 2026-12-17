@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+---
+
+## v2.3.0
+
 ### Browser Web UI
 
 - OpenFreeMap download estimates avoid prefetching, warn near the limit, and stop downloads at 250 MB. ([#2](https://github.com/HarukiToreda/E-ink-Map-Tiles/pull/2))
 - Added zoom buttons, steadier drag panning, and clearer buildings and labels with fewer overlaps. ([#3](https://github.com/HarukiToreda/E-ink-Map-Tiles/pull/3))
+- SD exports now bundle tiles, licenses, and attribution in MapTiles.zip; preview and export requests share provider-friendly limits.
+- Added Cloudflare Workers deployment support.
 
 ### Desktop application
 

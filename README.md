@@ -1,6 +1,6 @@
 # E-ink Map Tiles
 
-[Version 2.2.0](https://github.com/HarukiToreda/E-ink-Map-Tiles/releases/download/v2.2.0/EinkMapTiles-windows.exe) | [Electron desktop downloads](https://github.com/HarukiToreda/E-ink-Map-Tiles/releases/tag/v2.2.0)
+[Version 2.3.0](https://github.com/HarukiToreda/E-ink-Map-Tiles/releases/download/v2.3.0/EinkMapTiles-windows.exe) | [Electron desktop downloads](https://github.com/HarukiToreda/E-ink-Map-Tiles/releases/tag/v2.3.0)
 
 Local-only desktop app for generating e-paper-friendly offline map tiles for InkHUD in the Meshtastic firmware repo. Runs on Windows (pre-built `.exe`) and Linux/macOS (from source).
 
@@ -97,7 +97,7 @@ Tile count and flash estimates update automatically as you change settings.
 
 ## Map Preview
 
-The preview uses the same local vector renderer and e-paper conversion as exports — what you see matches the exported tiles. At zoom 15 and 16, river and creek names appear rotated along the waterway direction.
+The preview uses the same local vector renderer and e-paper conversion as exports — what you see matches the exported tiles. From zoom 13, sparse river and creek names follow suitable stretches of the waterway, including angled and vertical stretches.
 
 Controls:
 
