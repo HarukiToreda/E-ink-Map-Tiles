@@ -20,7 +20,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_inkhud_firmware import INKHUD_TARGETS, MAPTILE_DEST
+from build_inkhud_firmware import MAPTILE_DEST
+from firmware_releases import (fetch_map_releases, release_label, load_cached_releases,
+                               save_cached_releases, checkout_supports_maps,
+                               checkout_supports_target)
+from firmware_targets import fetch_targets, load_cached_targets
 
 # ── App data paths ─────────────────────────────────────────────────────────
 APP_DATA    = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "InkHUDBuilder"
@@ -39,6 +43,8 @@ CORE_DIR    = APP_DATA / "core"
 
 FIRMWARE_REPO = "https://github.com/meshtastic/firmware.git"
 FIRMWARE_BRANCH = "develop"
+RELEASE_CACHE = APP_DATA / "map-releases.json"
+TARGET_CACHE = APP_DATA / "device-catalogs"
 
 # python-build-standalone: a full CPython (venv, pip, everything — unlike the
 # stripped-down "embeddable" zip) distributed as a plain tarball with no
@@ -341,6 +347,12 @@ class BuilderApp(tk.Tk):
         self._pio_proc: subprocess.Popen | None = None
         self._log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._selected_target: dict | None = None
+        self._firmware_building = False
+        self._target_request_id = 0
+        self._targets_loading = False
+        self._targets_ref = None
+        self._discovery_threads = []
+        self._discovery_stopped = False
 
         self._configure_styles()
         self._build_ui()
@@ -348,6 +360,7 @@ class BuilderApp(tk.Tk):
         self._refresh_ports()
 
         self.after(200, self._check_first_run)
+        self.after(300, self._refresh_releases)
 
     def _check_first_run(self):
         if not pio_ready():
@@ -429,17 +442,26 @@ class BuilderApp(tk.Tk):
         fw_info = tk.Frame(top, bg=C_PANEL)
         fw_info.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         fw_info.columnconfigure(2, weight=1)
-        tk.Label(fw_info, text="Firmware", bg=C_PANEL, fg=C_MUTED,
+        tk.Label(fw_info, text="Firmware version", bg=C_PANEL, fg=C_MUTED,
                  font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 10))
         self._branch_var = tk.StringVar(value=FIRMWARE_BRANCH)
-        branch_combo = ttk.Combobox(fw_info, textvariable=self._branch_var,
-                                    values=["develop", "master"],
-                                    state="readonly", width=10)
-        branch_combo.grid(row=0, column=1, padx=(0, 10))
-        branch_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_fw_status())
+        self._firmware_choices = {"develop": "develop", "master": "master"}
+        for release in load_cached_releases(RELEASE_CACHE):
+            self._firmware_choices[release_label(release)] = release["tag_name"]
+        self._branch_combo = ttk.Combobox(fw_info, textvariable=self._branch_var,
+                                    values=list(self._firmware_choices),
+                                    state="readonly", width=34)
+        self._branch_combo.grid(row=0, column=1, padx=(0, 10), sticky="w")
+        self._branch_combo.bind("<<ComboboxSelected>>", self._on_firmware_selection)
+        self._release_refresh = self._btn(fw_info, "Refresh releases", self._refresh_releases, small=True)
+        self._release_refresh.grid(row=0, column=2, sticky="w")
+        self._releases_loading = False
+        self._release_status = tk.StringVar(value="Only map-compatible releases are listed; Alpha/Beta channels are labelled.")
+        tk.Label(fw_info, textvariable=self._release_status, bg=C_PANEL, fg=C_MUTED,
+                 font=("Segoe UI", 8), wraplength=630, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
         self._fw_status_var = tk.StringVar(value="")
         tk.Label(fw_info, textvariable=self._fw_status_var, bg=C_PANEL, fg=C_MUTED,
-                 font=("Segoe UI", 8)).grid(row=0, column=2, sticky="w")
+                 font=("Segoe UI", 8), wraplength=630, justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self._update_fw_status()
 
         # Setup status row
@@ -461,28 +483,15 @@ class BuilderApp(tk.Tk):
         ttk.Label(dev_frame, text="Target device", style="Head.TLabel").grid(
             row=0, column=0, sticky="w", padx=(0, 10))
 
-        # Build flat list with group headers (headers start with "─")
-        _HDR = "─"
-        esp_targets = [t for t in INKHUD_TARGETS if t["chip"] == "esp32s3"]
-        nrf_targets = [t for t in INKHUD_TARGETS if t["chip"] == "nrf52840"]
-        combo_values = (
-            [f"{_HDR} ESP32-S3 {_HDR*30}"]
-            + [f"  ● {t['label']}" for t in esp_targets]
-            + [f"{_HDR} nRF52840 {_HDR*30}"]
-            + [f"  ◆ {t['label']}" for t in nrf_targets]
-        )
-        # Map display label → target dict (headers map to None)
         self._combo_targets = {}
-        for v, t in zip(combo_values[1:1+len(esp_targets)], esp_targets):
-            self._combo_targets[v] = t
-        for v, t in zip(combo_values[2+len(esp_targets):], nrf_targets):
-            self._combo_targets[v] = t
-
         self._device_var = tk.StringVar()
         self._device_combo = ttk.Combobox(dev_frame, textvariable=self._device_var,
-                                          values=combo_values, state="readonly", width=48)
+                                          values=[], state="readonly", width=48)
         self._device_combo.grid(row=0, column=1, sticky="ew")
         self._device_combo.bind("<<ComboboxSelected>>", self._on_device_select)
+        self._target_status = tk.StringVar(value="Devices load automatically from the selected firmware version.")
+        tk.Label(dev_frame, textvariable=self._target_status, bg=C_PANEL, fg=C_MUTED,
+                 font=("Segoe UI", 8), wraplength=630, justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
         # Flash options
         flash_frame = ttk.Frame(self, style="Panel.TFrame", padding=(10, 8))
@@ -596,11 +605,119 @@ class BuilderApp(tk.Tk):
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 commit = result.stdout.strip() if result.returncode == 0 else "unknown"
-                self._fw_status_var.set(f"meshtastic/firmware — {commit}")
+                self._fw_status_var.set(f"Selected: {branch}. Cached checkout: {commit}")
             except Exception:
                 self._fw_status_var.set(f"meshtastic/firmware ({branch})")
         else:
             self._fw_status_var.set("Will clone meshtastic/firmware before first build")
+
+    def _refresh_releases(self):
+        if self._releases_loading or self._discovery_stopped:
+            return
+        self._refresh_targets()
+        self._releases_loading = True
+        self._release_refresh.configure(state="disabled")
+        self._release_status.set("Checking published releases for map support…")
+
+        def run():
+            try:
+                releases = fetch_map_releases()
+                try:
+                    save_cached_releases(RELEASE_CACHE, releases)
+                except OSError:
+                    pass  # A read-only cache must not hide a valid online result.
+                self.after(0, lambda r=releases: self._releases_ready(r))
+            except Exception as exc:
+                self.after(0, lambda error=str(exc): self._releases_ready(None, error))
+        self._start_discovery_thread(run)
+
+    def _start_discovery_thread(self, run):
+        self._discovery_threads = [t for t in self._discovery_threads if t.is_alive()]
+        thread = threading.Thread(target=run, daemon=True)
+        self._discovery_threads.append(thread)
+        thread.start()
+
+    def _releases_ready(self, releases, error=None):
+        if self._discovery_stopped:
+            return
+        if self._firmware_building:
+            self.after(500, lambda: self._releases_ready(releases, error))
+            return
+        self._releases_loading = False
+        # Do not change the selection or available refs during an active build.
+        if self._build_btn["state"] != "disabled":
+            self._release_refresh.configure(state="normal")
+        if releases is None:
+            self._release_status.set("Release refresh unavailable; using cached choices. Try Refresh releases again.")
+            self._emit(f"Could not refresh firmware releases: {error}", "warn")
+            return
+        self._firmware_choices = {"develop": "develop", "master": "master"}
+        self._firmware_choices.update({release_label(r): r["tag_name"] for r in releases})
+        self._branch_combo.configure(values=list(self._firmware_choices))
+        if self._branch_var.get() not in self._firmware_choices:
+            self._branch_var.set("")
+            self._fw_status_var.set("Previous release is no longer available; select another firmware version.")
+            self._refresh_targets()
+        self._release_status.set(f"{len(releases)} map-compatible releases. Revoked versions excluded; Alpha/Beta channels labelled.")
+
+    def _on_firmware_selection(self, _event=None):
+        self._update_fw_status()
+        self._refresh_targets()
+
+    def _set_targets(self, targets, preferred_env=None):
+        values = []
+        self._combo_targets = {}
+        for chip, title, symbol in (("esp32s3", "ESP32-S3", "●"), ("nrf52840", "nRF52840", "◆")):
+            group = [t for t in targets if t["chip"] == chip]
+            if not group:
+                continue
+            values.append(f"─ {title} ──────────────────────────────")
+            for target in group:
+                label = f"  {symbol} {target['label']} [{target['env']}]"
+                values.append(label)
+                self._combo_targets[label] = target
+        self._device_combo.configure(values=values)
+        selected = next((label for label, target in self._combo_targets.items()
+                         if target["env"] == preferred_env), "")
+        self._device_var.set(selected)
+        self._selected_target = self._combo_targets.get(selected)
+
+    def _refresh_targets(self):
+        if self._discovery_stopped:
+            return
+        ref = self._firmware_choices.get(self._branch_var.get())
+        preferred = self._selected_target["env"] if self._selected_target else None
+        self._target_request_id += 1
+        request_id = self._target_request_id
+        self._targets_ref = None
+        self._targets_loading = bool(ref)
+        self._set_targets(load_cached_targets(TARGET_CACHE, ref) if ref else [], preferred)
+        if not ref:
+            self._target_status.set("Select a firmware version to load its devices.")
+            return
+        self._device_combo.configure(state="disabled")
+        self._target_status.set(f"Checking InkHUD devices in {ref}…")
+        def run():
+            try:
+                targets = fetch_targets(ref, TARGET_CACHE)
+                self.after(0, lambda: self._targets_ready(request_id, ref, targets, preferred))
+            except Exception as exc:
+                self.after(0, lambda error=str(exc): self._targets_ready(request_id, ref, None, preferred, error))
+        self._start_discovery_thread(run)
+
+    def _targets_ready(self, request_id, ref, targets, preferred_env=None, error=None):
+        if getattr(self, "_discovery_stopped", False) or request_id != self._target_request_id:
+            return  # A slower response for the previous selection must not replace this list.
+        self._targets_loading = False
+        self._targets_ref = ref
+        if targets is None:
+            targets = load_cached_targets(TARGET_CACHE, ref)
+            self._target_status.set(f"Device refresh unavailable; {len(targets)} cached devices for {ref}. Use Refresh releases to retry.")
+            self._emit(f"Could not refresh devices for {ref}: {error}", "warn")
+        else:
+            self._target_status.set(f"{len(targets)} InkHUD devices in {ref}. Updates automatically with firmware selection.")
+        self._set_targets(targets, preferred_env)
+        self._device_combo.configure(state="readonly")
 
     def _update_setup_status(self):
         if pio_ready():
@@ -633,12 +750,20 @@ class BuilderApp(tk.Tk):
         )
         if not messagebox.askyesno("Clean all", msg):
             return
+        if self._firmware_building or any(t.is_alive() for t in self._discovery_threads):
+            self._emit("Wait for the build or release/device refresh to finish before cleaning.", "warn")
+            return
+        self._discovery_stopped = True
         try:
             _force_rmtree(APP_DATA)
         except Exception as exc:
+            self._discovery_stopped = False
             messagebox.showerror("Error", f"Could not remove {APP_DATA}:\n{exc}")
             return
         self._build_btn.configure(state="disabled")
+        self._branch_combo.configure(state="disabled")
+        self._device_combo.configure(state="disabled")
+        self._release_refresh.configure(state="disabled")
         self._emit("Cleaned. Restart the app to re-install.", "warn")
         self._update_setup_status()
         self._update_fw_status()
@@ -692,13 +817,16 @@ class BuilderApp(tk.Tk):
 
     # ── Firmware repo ─────────────────────────────────────────────────────
 
-    def _sync_firmware(self) -> bool:
+    def _sync_firmware(self, firmware_ref=None) -> bool:
         """Clone or pull the firmware repo. Returns True on success."""
         if not git_available():
             self._emit("Error: bundled Git is missing. Restart the app to reinstall it.", "fail")
             return False
 
-        branch = self._branch_var.get()
+        branch = firmware_ref or self._firmware_choices.get(self._branch_var.get())
+        if not branch:
+            self._emit("Select a firmware version before building.", "fail")
+            return False
 
         if not (FIRMWARE_DIR / ".git").exists():
             self._emit(f"Cloning meshtastic/firmware ({branch})…", "head")
@@ -720,7 +848,7 @@ class BuilderApp(tk.Tk):
         else:
             self._emit(f"Updating meshtastic/firmware ({branch})…", "head")
             rc = self._run_git(
-                ["fetch", "--depth=1", "origin", branch],
+                ["fetch", "--depth=1", "origin", ("refs/heads/" if branch in {"develop", "master"} else "refs/tags/") + branch],
                 cwd=FIRMWARE_DIR,
             )
             if rc == 0:
@@ -729,7 +857,7 @@ class BuilderApp(tk.Tk):
                     cwd=FIRMWARE_DIR,
                 )
             if rc == 0:
-                self._run_git(
+                rc = self._run_git(
                     ["submodule", "update", "--init", "--recursive", "--depth=1"],
                     cwd=FIRMWARE_DIR,
                 )
@@ -779,8 +907,16 @@ class BuilderApp(tk.Tk):
             messagebox.showwarning("Missing file", f"MapTile.h not found:\n{tile}")
             return
         tile_src = Path(tile).resolve() if tile else None
+        if self._targets_loading or self._targets_ref != self._firmware_choices.get(self._branch_var.get()):
+            messagebox.showwarning("Devices loading", "Wait for the selected firmware's device list, then select a target.")
+            return
         if self._selected_target is None:
             messagebox.showwarning("No target", "Select a target device.")
+            return
+
+        firmware_ref = self._firmware_choices.get(self._branch_var.get())
+        if not firmware_ref:
+            messagebox.showwarning("Firmware version", "Select a compatible firmware release or branch.")
             return
 
         do_upload = self._upload_var.get()
@@ -800,7 +936,11 @@ class BuilderApp(tk.Tk):
 
         self._kill_pio()
         self._cancel_flag.clear()
+        self._firmware_building = True
         self._build_btn.configure(state="disabled")
+        self._branch_combo.configure(state="disabled")
+        self._device_combo.configure(state="disabled")
+        self._release_refresh.configure(state="disabled")
         self._upload_btn.configure(state="disabled")
         self._cancel_btn.configure(state="normal")
         self._progress.grid()
@@ -814,7 +954,7 @@ class BuilderApp(tk.Tk):
 
         threading.Thread(
             target=self._run_build,
-            args=(tile_src, target, port, out_dir, log_dir),
+            args=(tile_src, target, port, out_dir, log_dir, firmware_ref),
             daemon=True,
         ).start()
 
@@ -972,11 +1112,12 @@ class BuilderApp(tk.Tk):
         self._cancel_btn.configure(state="disabled")
         self._status_var.set("Cancelling…")
 
-    def _run_build(self, tile_src, target, upload_port, out_dir, log_dir):
+    def _run_build(self, tile_src, target, upload_port, out_dir, log_dir, firmware_ref):
         env = target["env"]
 
         # 1. Sync firmware repo
-        if not self._sync_firmware():
+        self._emit(f"Firmware version: {firmware_ref}", "head")
+        if not self._sync_firmware(firmware_ref):
             self._emit("Aborting — could not sync firmware repo.", "fail")
             self.after(0, self._build_done, False)
             return
@@ -986,6 +1127,16 @@ class BuilderApp(tk.Tk):
             return
 
         fw_root = FIRMWARE_DIR
+
+        # Check before replacing the stock header, which is part of the format check.
+        if not checkout_supports_maps(fw_root):
+            self._emit(f"{firmware_ref} does not support our InkHUD map tiles. Choose another version.", "fail")
+            self.after(0, self._build_done, False)
+            return
+        if not checkout_supports_target(fw_root, env):
+            self._emit(f"{target['label']} is not available in {firmware_ref}. Choose a newer release or develop.", "fail")
+            self.after(0, self._build_done, False)
+            return
 
         # 2. Install MapTile.h (optional)
         if tile_src:
@@ -1033,7 +1184,7 @@ class BuilderApp(tk.Tk):
         out_dir.mkdir(exist_ok=True)
         for pattern in ("*.bin", "*.uf2", "*.hex", "*.mt.json"):
             for f in (fw_root / ".pio" / "build" / env).glob(pattern):
-                dst = out_dir / f"{env}_{f.name}"
+                dst = out_dir / f"{env}_{firmware_ref}_{f.name}"
                 shutil.copy2(f, dst)
                 self._emit(f"Saved: {dst.name}", "muted")
 
@@ -1147,7 +1298,11 @@ class BuilderApp(tk.Tk):
             pass
 
     def _build_done(self, success: bool):
+        self._firmware_building = False
         self._build_btn.configure(state="normal")
+        self._branch_combo.configure(state="readonly")
+        self._device_combo.configure(state="disabled" if self._targets_loading else "readonly")
+        self._release_refresh.configure(state="disabled" if self._releases_loading else "normal")
         self._upload_btn.configure(state="normal")
         self._cancel_btn.configure(state="disabled")
         self._progress.stop()

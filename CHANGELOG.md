@@ -12,6 +12,10 @@
 - Simpler road strokes are standard; optional nRF Compact reduces overview detail. InkHUD is the desktop default.
 - Faster previews and accurate sizing; sparse route/river labels and improved map detail, saved settings, and exports.
 
+### InkHUD Firmware Builder
+
+- Choose map-compatible Meshtastic releases with automatically updated device lists; revoked versions are excluded and compatibility is checked before building.
+
 ---
 
 ## v2.2.0
