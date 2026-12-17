@@ -48,6 +48,7 @@ The browser architecture and development workflow are documented in the [develop
 - GeoJSON overlays — import points/lines/polygons from a `.geojson` file, with per-layer zoom ranges and labels, baked into exported tiles the same way as markers.
 - Session save/load — save and restore the full tool state (map position, settings, markers, GeoJSON layers, tile selection) to a JSON file.
 - Map element toggles: land, water, roads, highways, paths, buildings, boundaries, labels, POI, transit.
+- A first-run InkHUD tutorial highlights location search, zooms, grids, Custom, device storage, nRF Compact, map elements, markers, and firmware/SD exports. It leaves the app usable while you follow along; use **See tutorial again** at the bottom of the controls to replay it. Dismissing or finishing it is remembered on this computer, separately from saved map sessions.
 - Desktop vector maps show sparse route numbers and river names from zoom 13, with river text following suitable bends and shared label collision checks. Water and Highways toggles also hide their labels.
 - Grayscale, mono, palette, and original output modes.
 - Regular map overzoom and a topo style with hillshade and contour lines.

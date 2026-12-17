@@ -10,7 +10,7 @@
 ### Desktop application
 
 - Simpler road strokes are standard; optional nRF Compact reduces overview detail. InkHUD is the desktop default.
-- Faster previews and accurate sizing; sparse route/river labels and improved map detail, saved settings, and exports.
+- Faster previews and accurate sizing; sparse route/river labels, a first-run tutorial, and map/export fixes.
 
 ### InkHUD Firmware Builder
 

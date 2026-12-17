@@ -21,6 +21,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from . import core as cli
+from .tutorial import Tutorial, should_show_tutorial
 
 
 DEFAULT_OUTPUT_BASE = Path.home() / "Downloads" / "EinkMapTiles"
@@ -405,6 +406,7 @@ class DesktopApp(tk.Tk):
         self._geojson_label_photo_refs: list[Any] = []
         self._geojson_label_cache: dict[tuple[str, int], Any] = {}
 
+        self._tutorial = None
         self.vars = self.make_vars()
         self.configure_styles()
         self.build_ui()
@@ -415,10 +417,13 @@ class DesktopApp(tk.Tk):
         self.estimate_tiles()
         self.update_inkhud_flash_bars()
         self.after(700, self.refresh_preview)
+        self.after(1000, self._maybe_show_tutorial)
         self.poll_messages()
         self.poll_preview_results()
 
     def destroy(self) -> None:
+        if self._tutorial is not None:
+            self._tutorial.close()
         self.preview_cancel.set()
         if self._inkhud_sample_cancel is not None:
             self._inkhud_sample_cancel.set()
@@ -656,6 +661,34 @@ class DesktopApp(tk.Tk):
         self.elements_outer, self.elements_content = self.build_elements(controls)
         self.elements_outer.grid(row=4, column=0, sticky="ew", pady=(0, 6))
         self.build_markers_section(controls).grid(row=5, column=0, sticky="ew", pady=(0, 6))
+        self.tutorial_button = self.flat_button(controls, "See tutorial again", self.show_tutorial)
+        self.tutorial_button.grid(row=6, column=0, sticky="ew", pady=(6, 12))
+        self.tutorial_targets = {
+            "search": [self.search_entry],
+            "zoom": [self.zoom_range_entry_min, self.zoom_range_entry_max, self.inkhud2_zoom_frame],
+            "grid": [self.grid_combo],
+            "custom": [self.inkhud_custom_btn, self.inkhud_zoom_toggles_frame],
+            "memory": [self.flash_bars_canvas],
+            "compact": [self.compact_nrf_frame],
+            "elements": [self.elements_content],
+            "markers": [self.collapsible_sections["collapse_markers"]["content"]],
+            "firmware": [self.inkhud_button],
+            "sd": [self.inkhud_sd_button],
+        }
+
+    def _maybe_show_tutorial(self) -> None:
+        if not should_show_tutorial():
+            return
+        if self.grab_current() is not None or self.state() == "iconic" or (self.export_thread and self.export_thread.is_alive()):
+            self.after(1000, self._maybe_show_tutorial)
+            return
+        self.show_tutorial()
+
+    def show_tutorial(self) -> None:
+        if self._tutorial is not None:
+            self._tutorial.window.lift()
+            return
+        self._tutorial = Tutorial(self)
 
     def bind_live_controls(self) -> None:
         preview_keys = ("mode", "brightness", "contrast", "threshold", "source", "url", "style", "compact_nrf")
